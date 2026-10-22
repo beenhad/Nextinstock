@@ -1,6 +1,6 @@
-import { mkdirSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
 import path from "node:path";
-import { config as loadDotenv } from "dotenv";
+import { config as loadDotenv, parse } from "dotenv";
 import type { EbayWriteMode, SystemStatus, DiscordAlerts } from "@/lib/types";
 
 loadDotenv({
@@ -87,6 +87,14 @@ export function saveDiscordWebhookUrl(url: string | null) {
 }
 
 export function ebayCredentials() {
+  // Preserve explicitly configured installations that predate the standalone credential flow.
+  const legacyFile = process.env.SELLERMAID_ENV_FILE?.trim();
+  if (legacyFile && existsSync(legacyFile)) {
+    const legacy = parse(readFileSync(legacyFile));
+    for (const key of ["EBAY_APP_ID", "EBAY_CERT_ID", "EBAY_REDIRECT_RU_NAME", "EBAY_REFRESH_TOKEN"]) {
+      if (!process.env[key] && legacy[key]) process.env[key] = legacy[key];
+    }
+  }
   const local = readLocalSecrets();
   const appId = process.env.EBAY_APP_ID?.trim() ?? "";
   const certId = process.env.EBAY_CERT_ID?.trim() ?? "";
@@ -95,7 +103,7 @@ export function ebayCredentials() {
   const source = local.ebayRefreshToken
     ? "nextinstock"
     : refreshToken
-      ? "environment"
+      ? legacyFile ? "sellermaid" : "environment"
       : "missing";
 
   return {
@@ -104,7 +112,7 @@ export function ebayCredentials() {
     ruName,
     refreshToken,
     grantedScopes: local.ebayGrantedScopes ?? [],
-    source: source as "nextinstock" | "environment" | "missing",
+    source: source as "nextinstock" | "sellermaid" | "environment" | "missing",
   };
 }
 
@@ -136,6 +144,7 @@ export function defaultItemId(): string {
 
 export function systemStatus(): SystemStatus {
   const credentials = ebayCredentials();
+  const ebayConfigured = Boolean(credentials.appId && credentials.certId && credentials.refreshToken);
   const requiredWriteScope = "https://api.ebay.com/oauth/api_scope/sell.inventory";
   const hasLocalWriteGrant =
     credentials.source === "nextinstock" && credentials.grantedScopes.includes(requiredWriteScope);
@@ -146,12 +155,14 @@ export function systemStatus(): SystemStatus {
     liveWritesBlocker = "Write mode is dry-run.";
   } else if (!persistentStorage) {
     liveWritesBlocker = "Live restocking needs persistent storage and a hosted worker.";
+  } else if (!ebayConfigured) {
+    liveWritesBlocker = "Configure eBay developer credentials before enabling live restocks.";
   } else if (!hasLocalWriteGrant) {
     liveWritesBlocker = "Reconnect eBay in Nextinstock with sell.inventory permission.";
   }
 
   return {
-    ebayConfigured: Boolean(credentials.appId && credentials.certId && credentials.refreshToken),
+    ebayConfigured,
     ebayCredentialSource: credentials.source,
     writeMode,
     storageDriver: "local",
@@ -160,7 +171,7 @@ export function systemStatus(): SystemStatus {
     pollSeconds: pollSeconds(),
     restockDelaySeconds: restockDelaySeconds(),
     defaultItemId: defaultItemId(),
-    liveWritesAuthorized: writeMode === "live" && persistentStorage && hasLocalWriteGrant,
+    liveWritesAuthorized: writeMode === "live" && persistentStorage && ebayConfigured && hasLocalWriteGrant,
     liveWritesBlocker,
     discordConnected: Boolean(discordWebhookUrl()),
     discordAlerts: discordAlerts(),

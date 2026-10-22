@@ -29,9 +29,11 @@ import type {
   ListingSnapshot,
   QueuedCopy,
   RestockTask,
+  RestockPlan,
   SystemStatus,
   WorkerResult,
 } from "@/lib/types";
+import { mutationFetch } from "@/lib/mutation-fetch";
 import { BrandMark } from "./brand-mark";
 import { ToolSupport } from "./tool-support";
 import { ListingsHome } from "./listings-home";
@@ -232,7 +234,15 @@ export function ToolPrototype() {
     setBusyTaskId(taskId);
     setError("");
     try {
-      const response = await fetch(`/api/tasks/${taskId}/check`, { method: "POST" });
+      let review: RestockPlan | undefined;
+      if (status?.liveWritesAuthorized) {
+        const preview = await fetch(`/api/tasks/${taskId}/plan`, { cache: "no-store" });
+        const body = await preview.json() as { plan?: RestockPlan; error?: string };
+        if (!preview.ok || !body.plan) throw new Error(body.error || "Could not preview the live check");
+        review = body.plan;
+      }
+      const response = await fetch(`/api/tasks/${taskId}/check`, { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ allowLive: Boolean(status?.liveWritesAuthorized), planToken: review?.planToken }) });
       const payload = (await response.json()) as { result?: WorkerResult; error?: string };
       if (!response.ok || !payload.result) throw new Error(payload.error || "Task check failed");
       await reload();
@@ -257,8 +267,8 @@ export function ToolPrototype() {
     try {
       const url = `/api/tasks/${taskId}/copies/${copyId}`;
       const response = body.action === "remove"
-        ? await fetch(url, { method: "DELETE" })
-        : await fetch(url, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        ? await mutationFetch(url, { method: "DELETE" })
+        : await mutationFetch(url, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       const payload = await response.json() as { task?: RestockTask; error?: string };
       if (!response.ok || !payload.task) throw new Error(payload.error || "Could not update the queue");
       if (queueSequence.current.get(taskId) === sequence) {
@@ -283,7 +293,7 @@ export function ToolPrototype() {
     if (patch.order && !patch.fromDrag) withTransition(commit, "data"); else commit();
     setError("");
     try {
-      const response = await fetch(`/api/tasks/${taskId}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...patch, fromDrag: undefined }) });
+      const response = await mutationFetch(`/api/tasks/${taskId}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...patch, fromDrag: undefined }) });
       const payload = await response.json() as { task?: RestockTask; error?: string };
       if (!response.ok || !payload.task) throw new Error(payload.error || "Could not save the change");
       if (queueSequence.current.get(taskId) === sequence) {
@@ -324,7 +334,7 @@ export function ToolPrototype() {
       form.set("prices", JSON.stringify(copies.prices.map((price) => price === null ? null : price.toFixed(2))));
       if (copies.releaseDelaySeconds !== undefined && copies.releaseDelaySeconds !== null) form.set("releaseDelaySeconds", String(copies.releaseDelaySeconds));
       if (copies.needsApproval) form.set("needsApproval", "true");
-      const response = await fetch(`/api/tasks/${taskId}/copies`, { method: "POST", body: form });
+      const response = await mutationFetch(`/api/tasks/${taskId}/copies`, { method: "POST", body: form });
       const payload = await response.json() as { task?: RestockTask; error?: string };
       if (!response.ok || !payload.task) throw new Error(payload.error || "Could not add copies");
       let task = payload.task;
@@ -333,7 +343,7 @@ export function ToolPrototype() {
         const added = task.queuedCopies.filter((copy) => !known.has(copy.id)).map((copy) => copy.id);
         const rest = task.queuedCopies.map((copy) => copy.id).filter((id) => !added.includes(id));
         const order = [...rest.slice(0, at), ...added, ...rest.slice(at)];
-        const reordered = await fetch(`/api/tasks/${taskId}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ order }) });
+        const reordered = await mutationFetch(`/api/tasks/${taskId}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ order }) });
         const reorderPayload = await reordered.json() as { task?: RestockTask };
         if (reordered.ok && reorderPayload.task) task = reorderPayload.task;
       }
@@ -355,7 +365,7 @@ export function ToolPrototype() {
       form.set("targetPrice", copy.price.trim());
       if (copy.grade) form.set("grade", copy.grade);
       copy.files.forEach((file) => form.append("photos", file));
-      const response = await fetch(`/api/tasks/${taskId}/copies`, { method: "POST", body: form });
+      const response = await mutationFetch(`/api/tasks/${taskId}/copies`, { method: "POST", body: form });
       const payload = await response.json() as { task?: RestockTask; error?: string };
       if (!response.ok || !payload.task) throw new Error(payload.error || "Could not add the copy");
       flushSync(() => setTasks((list) => list.map((task) => task.id === taskId ? payload.task! : task)));
@@ -370,17 +380,40 @@ export function ToolPrototype() {
   async function approve(taskId: string): Promise<boolean> {
     setError("");
     try {
-      const response = await fetch(`/api/tasks/${taskId}/approve`, { method: "POST" });
+      const review = tasksRef.current.find((task) => task.id === taskId)?.pendingApproval;
+      if (!review) throw new Error("Check this listing and review the next copy before approving");
+      const response = await mutationFetch(`/api/tasks/${taskId}/approve`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(review) });
       const payload = await response.json() as { error?: string };
       if (!response.ok) throw new Error(payload.error || "Could not approve");
       await reload();
-      showToast("Approved. The next one is going up.");
+      showToast("Approved. The worker will check this copy next.");
       if (window.location.search.includes("approve=")) window.history.replaceState(null, "", "/tool");
       return true;
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not approve");
+      await reload().catch(() => undefined);
       return false;
     }
+  }
+
+  async function togglePaused(taskId: string): Promise<boolean> {
+    const current = tasksRef.current.find((task) => task.id === taskId);
+    if (!current) return false;
+    setBusyTaskId(taskId);
+    setError("");
+    try {
+      const action = current.status === "paused" ? "resume" : "pause";
+      const response = await mutationFetch(`/api/tasks/${taskId}/${action}`, { method: "POST" });
+      const payload = await response.json() as { task?: RestockTask; error?: string };
+      if (!response.ok || !payload.task) throw new Error(payload.error || "Could not change monitoring");
+      setTasks((list) => list.map((task) => task.id === taskId ? payload.task! : task));
+      showToast(action === "pause" ? "Monitoring paused for this listing" : "Monitoring resumed for this listing");
+      return true;
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not change monitoring");
+      await reload().catch(() => undefined);
+      return false;
+    } finally { setBusyTaskId(null); }
   }
 
   function openTask(taskId: string | null) {
@@ -447,6 +480,9 @@ export function ToolPrototype() {
         <header className="tool-topbar">
           <div className="tool-mobile-brand"><BrandMark /></div>
           <div className="tool-top-actions">
+            {status?.worker && <span className={`tool-sync-status ${status.worker.healthy ? "" : "is-dry-run"}`}>
+              <span /> {status.worker.running ? status.worker.healthy ? "Watching" : "Watcher needs attention" : "Watcher stopped"}
+            </span>}
             <span className={`tool-sync-status ${!status?.liveWritesAuthorized ? "is-dry-run" : ""}`}>
               <span /> {status?.liveWritesAuthorized ? "Live" : status?.writeMode === "live" ? "Live mode not ready" : "Test mode"}
             </span>
@@ -473,6 +509,7 @@ export function ToolPrototype() {
                 onBack: () => openTask(null),
                 onCheck: () => void checkTask(openTaskData.id),
                 onApprove: () => approve(openTaskData.id),
+                onTogglePaused: () => togglePaused(openTaskData.id),
                 onQueueAction: (copyId, body) => updateQueue(openTaskData.id, copyId, body),
                 onPatch: (patch) => patchTask(openTaskData.id, patch),
                 onAddIdentical: (copies) => addIdentical(openTaskData.id, copies),
@@ -550,7 +587,7 @@ function TaskBuilder({
       form.set("itemId", listing.itemId);
       form.set("startEmpty", "true");
       if (variationKey) form.set("variationKey", variationKey);
-      const response = await fetch("/api/tasks", { method: "POST", body: form });
+      const response = await mutationFetch("/api/tasks", { method: "POST", body: form });
       const payload = (await response.json()) as { task?: RestockTask; error?: string };
       if (!response.ok || !payload.task) throw new Error(payload.error || "Couldn't add the listing");
       await onCreated(payload.task);

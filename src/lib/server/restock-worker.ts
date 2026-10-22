@@ -11,6 +11,7 @@ import {
   photoStorageRecord,
   recordObservation,
   recordPhotoEbayUpload,
+  requestHandoffApproval,
   releaseTaskLease,
   renewTaskLease,
   scheduleHandoffRun,
@@ -22,6 +23,8 @@ import { fetchListing, reviseFixedPriceListing, reviseFixedPriceQuantity, revise
 import { readStoredImage } from "./storage";
 import { flushDiscordNotifications, queueWorkerDiscordUpdate } from "./discord";
 import { saleTriggerState } from "./sale-trigger";
+import { handoffPlanToken } from "./handoff-identity";
+import { OperationError } from "./operation-error";
 
 /**
  * A single-item copy with no photos is an "identical" copy: it keeps the live listing's
@@ -36,6 +39,7 @@ export function effectiveCopyContent(copy: { photos: unknown[]; conditionDescrip
 
 export function buildRestockPlan(task: RestockTask, current = task.listing): RestockPlan {
   const blockers = [...current.unsupportedReasons];
+  if (task.status === "paused") blockers.push("This task is paused");
   if (!task.variationKey && current.variations.length) blockers.push("This task has no selected variation");
   const variation = task.variationKey ? current.variations.find((candidate) => candidate.key === task.variationKey) : null;
   if (task.variationKey && !variation) blockers.push("The selected variation is no longer on eBay");
@@ -81,6 +85,8 @@ export function buildRestockPlan(task: RestockTask, current = task.listing): Res
       restoreAvailableQuantityTo: 1,
     },
     blockers,
+    planToken: handoffPlanToken(task, current),
+    approval: task.pendingApproval?.planToken === handoffPlanToken(task, current) ? task.pendingApproval : null,
   };
 }
 
@@ -100,7 +106,7 @@ export function appliedCopyMatches(
   if (!priceMatches(listing.price, targetPrice)) return false;
   if (listing.imageUrls.length !== pictureUrls.length) return false;
   if (!pictureUrls.every((url, index) => listing.imageUrls[index] === url)) return false;
-  if (listing.conditionDescription?.trim() !== conditionDescription.trim()) return false;
+  if ((listing.conditionDescription ?? "").trim() !== conditionDescription.trim()) return false;
   return !conditionId || listing.conditionId === conditionId;
 }
 
@@ -186,8 +192,13 @@ function scheduleOrWaitForRestock(
 
 /** Hold a sale's restock until the seller approves it, when the next copy asks for that. */
 function approvalGate(task: RestockTask, listing: ListingSnapshot, plan: RestockPlan, run: HandoffRun): WorkerResult | null {
-  if (!task.queuedCopy?.needsApproval || run.approvedAt) return null;
-  if (run.status !== "awaiting_approval") updateHandoffRun(run.id, { status: "awaiting_approval", error: null });
+  if (!task.queuedCopy?.needsApproval) return null;
+  const planToken = handoffPlanToken(task, listing);
+  if (run.approvedAt && run.copyId === task.queuedCopy.id && run.approvalToken === planToken) return null;
+  if (run.status !== "awaiting_approval" || run.copyId !== task.queuedCopy.id || run.approvalToken !== planToken) {
+    requestHandoffApproval(task, run, planToken);
+  }
+  plan.approval = { runId: run.id, copyId: task.queuedCopy.id, planToken };
   setTaskStatus(task.id, "awaiting_approval");
   appendActivity({
     taskId: task.id,
@@ -195,7 +206,7 @@ function approvalGate(task: RestockTask, listing: ListingSnapshot, plan: Restock
     level: "info",
     message: `Sold. ${task.queuedCopy.internalReference} is ready and waiting for your OK.`,
     details: { copyId: task.queuedCopy.id },
-    dedupeKey: `awaiting-approval:${run.id}`,
+    dedupeKey: `awaiting-approval:${run.id}:${planToken}`,
   });
   return { taskId: task.id, action: "awaiting_approval", message: "Waiting for your OK to put the next copy up", listing, plan };
 }
@@ -214,6 +225,7 @@ async function processVariationTask(
   listing: ListingSnapshot,
   plan: RestockPlan,
   owner: string,
+  allowLive?: boolean,
 ): Promise<WorkerResult> {
   const variation = listing.variations.find((candidate) => candidate.key === task.variationKey);
   if (!listing.supported || !variation) {
@@ -232,7 +244,8 @@ async function processVariationTask(
     };
   }
   const run = getOrCreateHandoffRun(task.id, variation.quantitySold);
-  if (variation.quantityAvailable === 1 && run.status === "publishing" && task.queuedCopy && priceMatches(variation.price, task.queuedCopy.targetPrice)) {
+  if (variation.quantityAvailable === 1 && ["publishing", "failed"].includes(run.status) && task.queuedCopy &&
+    (!run.copyId || run.copyId === task.queuedCopy.id) && variation.quantitySold === run.triggerQuantitySold && priceMatches(variation.price, task.queuedCopy.targetPrice)) {
     completeHandoff({ taskId: task.id, copyId: task.queuedCopy.id, runId: run.id, snapshot: listing });
     return { taskId: task.id, action: "restocked", message: "Confirmed the selected variation is available", listing, plan, remainingQueuedCopies: getTask(task.id)?.queuedCopies.length ?? 0 };
   }
@@ -256,8 +269,8 @@ async function processVariationTask(
   const waitingOnSeller = approvalGate(task, listing, plan, run);
   if (waitingOnSeller) return waitingOnSeller;
   const status = systemStatus();
-  if (!status.liveWritesAuthorized) {
-    const message = `Dry-run ready: ${status.liveWritesBlocker ?? "live writes are blocked"}`;
+  if (!status.liveWritesAuthorized || allowLive === false) {
+    const message = `Dry-run ready: ${status.liveWritesBlocker ?? "live writes were not authorized for this check"}`;
     setTaskStatus(task.id, "dry_run_ready");
     updateHandoffRun(run.id, { status: "dry_run", error: null });
     appendActivity({ taskId: task.id, type: "dry_run_ready", level: "info", message, details: { variationKey: task.variationKey }, dedupeKey: `variation-dry-run:${run.id}` });
@@ -267,7 +280,7 @@ async function processVariationTask(
   if (scheduled) return scheduled;
   try {
     setTaskStatus(task.id, "processing");
-    updateHandoffRun(run.id, { status: "publishing", error: null });
+    updateHandoffRun(run.id, { status: "publishing", copyId: task.queuedCopy.id, error: null });
     await announceRestocking(task.id, listing, plan);
     renewTaskLease(task.id, owner);
     await reviseFixedPriceVariationQuantity(listing.itemId, variation, 1, task.queuedCopy.targetPrice);
@@ -288,9 +301,10 @@ async function processVariationTask(
   }
 }
 
-export async function processTask(taskId: string): Promise<WorkerResult> {
+export async function processTask(taskId: string, options: { expectedPlanToken?: string; allowLive?: boolean } = {}): Promise<WorkerResult> {
   const task = getTask(taskId);
   if (!task) throw new Error(`Restock task ${taskId} was not found`);
+  if (task.status === "paused") return { taskId, action: "skipped", message: "This task is paused", listing: task.listing };
   const owner = randomUUID();
   if (!acquireTaskLease(taskId, owner)) {
     return {
@@ -301,7 +315,7 @@ export async function processTask(taskId: string): Promise<WorkerResult> {
     };
   }
   try {
-    const result = await processTaskWithLease(taskId, owner);
+    const result = await processTaskWithLease(taskId, owner, options);
     if (result.plan && ["restock_scheduled", "held_at_zero", "dry_run_ready"].includes(result.action)) {
       result.trigger = {
         kind: task.lastSeenQuantitySold < result.plan.trigger.currentQuantitySold ? "new_sale" : "already_at_zero",
@@ -321,15 +335,18 @@ export async function processTask(taskId: string): Promise<WorkerResult> {
   }
 }
 
-async function processTaskWithLease(taskId: string, owner: string): Promise<WorkerResult> {
+async function processTaskWithLease(taskId: string, owner: string, options: { expectedPlanToken?: string; allowLive?: boolean }): Promise<WorkerResult> {
   const task = getTask(taskId);
   if (!task) throw new Error(`Restock task ${taskId} was not found`);
   const listing = await fetchListing(task.itemId);
+  if (options.expectedPlanToken && handoffPlanToken(task, listing) !== options.expectedPlanToken) {
+    throw new OperationError("STALE_PLAN", "The listing or queued copy changed. Read and review a new plan before executing.", 409);
+  }
   recordObservation(task.id, listing);
   const refreshedTask = getTask(task.id) ?? task;
   const plan = buildRestockPlan(refreshedTask, listing);
   if (task.variationKey) {
-    return processVariationTask(refreshedTask, listing, plan, owner);
+    return processVariationTask(refreshedTask, listing, plan, owner, options.allowLive);
   }
   if (listing.variations.length) {
     const message = "This task has no selected variation; create a task for the specific option";
@@ -367,6 +384,7 @@ async function processTaskWithLease(taskId: string, owner: string): Promise<Work
     listing.quantityAvailable > 0 &&
     ["revising", "publishing", "failed"].includes(run.status) &&
     refreshedTask.queuedCopy &&
+    (!run.copyId || run.copyId === refreshedTask.queuedCopy.id) &&
     appliedCopyMatches(
       listing,
       run.ebayPictureUrls,
@@ -434,8 +452,8 @@ async function processTaskWithLease(taskId: string, owner: string): Promise<Work
   if (waitingOnSeller) return waitingOnSeller;
 
   const status = systemStatus();
-  if (!status.liveWritesAuthorized) {
-    const message = `Dry-run ready: ${status.liveWritesBlocker ?? "live writes are blocked"}`;
+  if (!status.liveWritesAuthorized || options.allowLive === false) {
+    const message = `Dry-run ready: ${status.liveWritesBlocker ?? "live writes were not authorized for this check"}`;
     setTaskStatus(task.id, "dry_run_ready");
     updateHandoffRun(run.id, { status: "dry_run", error: null });
     appendActivity({
@@ -453,7 +471,7 @@ async function processTaskWithLease(taskId: string, owner: string): Promise<Work
   if (scheduled) return scheduled;
 
   setTaskStatus(task.id, "processing");
-  updateHandoffRun(run.id, { status: "uploading", error: null });
+  updateHandoffRun(run.id, { status: "uploading", copyId: refreshedTask.queuedCopy.id, error: null });
   appendActivity({
     taskId: task.id,
     type: "restock_started",
@@ -547,9 +565,10 @@ async function processTaskWithLease(taskId: string, owner: string): Promise<Work
   }
 }
 
-export async function processAllTasks(): Promise<WorkerResult[]> {
+export async function processAllTasks(shouldStop: () => boolean = () => false): Promise<WorkerResult[]> {
   const results: WorkerResult[] = [];
   for (const taskId of activeTaskIds()) {
+    if (shouldStop()) break;
     try {
       results.push(await processTask(taskId));
     } catch (error) {

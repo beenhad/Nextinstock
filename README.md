@@ -103,6 +103,18 @@ secrets.json         eBay grant and Discord webhook (mode 600)
 Back it up like any other business data.
 </details>
 
+## Use it from an agent
+
+The local app has a JSON API and a schema-backed CLI for queue management, plan review, copy-specific approval, pause/resume, and worker health:
+
+```bash
+npm run --silent agent -- schema
+npm run --silent agent -- status
+npm run --silent agent -- tasks.list
+```
+
+See [agent operations](docs/agent-operations.md) and the [operations skill](skills/nextinstock-operations/SKILL.md). Mutations require a request ID so retries cannot add the same copies twice. Live checks require explicit consent and the reviewed plan token.
+
 ## Come back for updates
 
 ```bash

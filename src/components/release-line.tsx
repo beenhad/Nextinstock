@@ -12,7 +12,7 @@ import {
 } from "@dnd-kit/core";
 import { SortableContext, rectSortingStrategy, sortableKeyboardCoordinates, useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { ArrowLeft, Camera, Check, ImagePlus, LoaderCircle, Minus, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import { ArrowLeft, Camera, Check, ImagePlus, LoaderCircle, Minus, Pause, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import {
   useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type DragEvent as ReactDragEvent, type ReactNode,
@@ -40,6 +40,7 @@ export type ReleaseLineActions = {
   onBack: () => void;
   onCheck: () => void;
   onApprove: () => Promise<boolean>;
+  onTogglePaused: () => Promise<boolean>;
   onQueueAction: (copyId: string, body: QueueAction) => Promise<boolean>;
   onPatch: (patch: TaskPatch) => Promise<boolean>;
   onAddIdentical: (copies: IdenticalCopies) => Promise<RestockTask | null>;
@@ -244,7 +245,12 @@ export function ReleaseLine({ task, busy, actions }: { task: RestockTask; busy: 
         </p>
       </div>
       <ListingState task={task} />
-      <button type="button" className="rl-icon" onClick={actions.onCheck} disabled={busy} title="Check eBay now" aria-label="Check eBay now">
+      <button type="button" className="rl-icon" onClick={() => void actions.onTogglePaused()} disabled={busy}
+        aria-pressed={task.status === "paused"} title={task.status === "paused" ? "Resume monitoring; overdue restocks may become eligible" : "Pause monitoring"}
+        aria-label={task.status === "paused" ? "Resume monitoring" : "Pause monitoring"}>
+        {task.status === "paused" ? <Play size={17} aria-hidden="true" /> : <Pause size={17} aria-hidden="true" />}
+      </button>
+      <button type="button" className="rl-icon" onClick={actions.onCheck} disabled={busy || task.status === "paused"} title="Check eBay now" aria-label="Check eBay now">
         <RefreshCw size={17} className={busy ? "spin" : ""} />
       </button>
     </header>

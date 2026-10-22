@@ -136,3 +136,9 @@ export function storeTaskImages(
 export function readStoredImage(storageKey: string): Buffer {
   return imageStorageDriver().readImage(storageKey);
 }
+
+export function discardStoredImages(images: StoredImage[]) {
+  for (const image of images) {
+    try { unlinkSync(absoluteStoragePath(image.storageKey)); } catch { /* Already removed or unavailable. */ }
+  }
+}

@@ -111,6 +111,13 @@ export interface RestockTask {
   lastError: string | null;
   createdAt: string;
   updatedAt: string;
+  pendingApproval?: HandoffApproval | null;
+}
+
+export interface HandoffApproval {
+  runId: string;
+  copyId: string;
+  planToken: string;
 }
 
 export interface ActivityEvent {
@@ -125,7 +132,7 @@ export interface ActivityEvent {
 
 export interface SystemStatus {
   ebayConfigured: boolean;
-  ebayCredentialSource: "nextinstock" | "environment" | "missing";
+  ebayCredentialSource: "nextinstock" | "sellermaid" | "environment" | "missing";
   writeMode: EbayWriteMode;
   storageDriver: "local";
   storagePath: string;
@@ -138,6 +145,28 @@ export interface SystemStatus {
   discordConnected: boolean;
   discordAlerts: DiscordAlerts;
   publicUrl: string;
+  worker?: WorkerHealth;
+}
+
+export interface WorkerHeartbeat {
+  instanceId: string;
+  pid: number;
+  mode: "continuous" | "once";
+  state: "running" | "stopped";
+  startedAt: string;
+  heartbeatAt: string;
+  lastTickStartedAt: string | null;
+  lastTickFinishedAt: string | null;
+  lastError: string | null;
+  checkedTasks: number;
+  failedTasks: number;
+}
+
+export interface WorkerHealth {
+  running: boolean;
+  healthy: boolean;
+  staleAfterSeconds: number;
+  instances: Array<WorkerHeartbeat & { alive: boolean; stale: boolean }>;
 }
 
 /** Which Discord messages to send. */
@@ -176,6 +205,8 @@ export interface RestockPlan {
     restoreAvailableQuantityTo: 1;
   };
   blockers: string[];
+  planToken?: string;
+  approval?: HandoffApproval | null;
 }
 
 export interface WorkerResult {

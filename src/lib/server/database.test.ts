@@ -5,6 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import type { ListingSnapshot } from "@/lib/types";
+import { handoffPlanToken } from "./handoff-identity";
 
 test("only one worker owns a task, and an expired lease can be recovered", async (t) => {
   const directory = mkdtempSync(path.join(tmpdir(), "nextinstock-lease-"));
@@ -28,7 +29,7 @@ test("only one worker owns a task, and an expired lease can be recovered", async
   legacy.prepare("INSERT INTO copies VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
     .run("legacy-copy", "legacy-task", "LEGACY", null, null, "Saved note", "queued", "2025-01-01", "2025-01-01");
   legacy.close();
-  const { acquireTaskLease, addQueuedCopy, approveHandoffRun, updateHandoffRun, completeHandoff, createTask, getOrCreateHandoffRun, getTask, moveQueuedCopy, pendingDiscordNotifications, queueDiscordNotification, recordDiscordDelivery, releaseTaskLease, removeQueuedCopy, renewTaskLease, reorderQueuedCopies, scheduleHandoffRun, setQueuedCopyPrices, updateQueuedCopyDetails, updateTaskSettings, updateQueuedCopyPrice, upsertListing } = await import("./database");
+  const { acquireTaskLease, addQueuedCopy, approveHandoffRun, requestHandoffApproval, completeHandoff, createTask, getOrCreateHandoffRun, getTask, moveQueuedCopy, pendingDiscordNotifications, queueDiscordNotification, recordDiscordDelivery, releaseTaskLease, removeQueuedCopy, renewTaskLease, reorderQueuedCopies, scheduleHandoffRun, setQueuedCopyPrices, updateQueuedCopyDetails, updateTaskSettings, updateQueuedCopyPrice, upsertListing } = await import("./database");
   const snapshot: ListingSnapshot = {
     itemId: "123456789",
     sku: null,
@@ -163,12 +164,14 @@ test("only one worker owns a task, and an expired lease can be recovered", async
   assert.throws(() => updateQueuedCopyDetails("blank-task", "blank-1", { grade: "mint" }), /condition/);
   // Approval releases only a run that is actually waiting.
   const waitingRun = getOrCreateHandoffRun("blank-task", 9);
-  assert.equal(approveHandoffRun("blank-task"), false);
-  updateHandoffRun(waitingRun.id, { status: "awaiting_approval" });
-  assert.equal(approveHandoffRun("blank-task"), true);
+  const waitingTask = getTask("blank-task")!;
+  const review = { runId: waitingRun.id, copyId: waitingTask.queuedCopy!.id, planToken: handoffPlanToken(waitingTask) };
+  assert.throws(() => approveHandoffRun("blank-task", review), /changed/);
+  requestHandoffApproval(waitingTask, waitingRun, review.planToken);
+  assert.equal(approveHandoffRun("blank-task", review), true);
   const approved = getOrCreateHandoffRun("blank-task", 9);
   assert.ok(approved.approvedAt);
   assert.equal(approved.status, "created");
-  assert.equal(approveHandoffRun("blank-task"), false);
+  assert.throws(() => approveHandoffRun("blank-task", review), /changed/);
 
 });

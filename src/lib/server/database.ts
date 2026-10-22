@@ -9,12 +9,52 @@ import type {
   RestockTask,
   TaskPhoto,
   TaskStatus,
+  HandoffApproval,
+  WorkerHeartbeat,
+  WorkerHealth,
 } from "@/lib/types";
 import { clampRestockDelay, dataDirectory } from "./config";
+import { handoffPlanToken } from "./handoff-identity";
+import { OperationError } from "./operation-error";
 import { assertTargetPrice } from "./price";
 import type { StoredImage } from "./storage";
 
 let instance: DatabaseSync | null = null;
+let transactionDepth = 0;
+
+function beginTransaction(db: DatabaseSync): string | null {
+  const savepoint = transactionDepth ? `nextinstock_${transactionDepth}` : null;
+  db.exec(savepoint ? `SAVEPOINT ${savepoint}` : "BEGIN IMMEDIATE");
+  transactionDepth += 1;
+  return savepoint;
+}
+
+function commitTransaction(db: DatabaseSync, savepoint: string | null) {
+  db.exec(savepoint ? `RELEASE SAVEPOINT ${savepoint}` : "COMMIT");
+  transactionDepth -= 1;
+}
+
+function rollbackTransaction(db: DatabaseSync, savepoint: string | null) {
+  if (savepoint) {
+    db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+    db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+  } else db.exec("ROLLBACK");
+  transactionDepth -= 1;
+}
+
+/** Synchronous mutations and their receipt commit together, including nested edits. */
+export function withDatabaseTransaction<T>(action: () => T): T {
+  const db = database();
+  const transaction = beginTransaction(db);
+  try {
+    const result = action();
+    commitTransaction(db, transaction);
+    return result;
+  } catch (error) {
+    rollbackTransaction(db, transaction);
+    throw error;
+  }
+}
 
 function database(): DatabaseSync {
   if (instance) return instance;
@@ -131,6 +171,21 @@ function database(): DatabaseSync {
       created_at TEXT NOT NULL,
       sent_at TEXT
     );
+
+    CREATE TABLE IF NOT EXISTS mutation_receipts (
+      scope TEXT NOT NULL,
+      request_key TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      response_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY(scope, request_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS worker_heartbeats (
+      instance_id TEXT PRIMARY KEY,
+      heartbeat_at TEXT NOT NULL,
+      payload_json TEXT NOT NULL
+    );
   `);
   const listingColumns = db.prepare("PRAGMA table_info(listings)").all() as Array<{
     name?: string;
@@ -215,6 +270,12 @@ function database(): DatabaseSync {
   }
   if (!handoffColumns.some((column) => column.name === "approved_at")) {
     db.exec("ALTER TABLE handoff_runs ADD COLUMN approved_at TEXT");
+  }
+  if (!handoffColumns.some((column) => column.name === "copy_id")) {
+    db.exec("ALTER TABLE handoff_runs ADD COLUMN copy_id TEXT");
+  }
+  if (!handoffColumns.some((column) => column.name === "approval_token")) {
+    db.exec("ALTER TABLE handoff_runs ADD COLUMN approval_token TEXT");
   }
   const settingsColumns = db.prepare("PRAGMA table_info(restock_tasks)").all() as Array<{ name?: string }>;
   if (!settingsColumns.some((column) => column.name === "restock_delay_seconds")) {
@@ -405,6 +466,8 @@ function taskFromRow(row: Record<string, unknown>): RestockTask {
     "SELECT * FROM copies WHERE task_id = ? AND status IN ('queued', 'applying', 'failed') ORDER BY queue_position ASC, created_at ASC, rowid ASC",
   ).all(asString(row.task_id)) as Record<string, unknown>[];
   const queuedCopies = copyRows.map((copy) => mapCopy(copy)).filter((copy): copy is QueuedCopy => Boolean(copy));
+  const pending = database().prepare("SELECT id, copy_id, approval_token FROM handoff_runs WHERE task_id = ? AND status = 'awaiting_approval' ORDER BY created_at DESC LIMIT 1")
+    .get(asString(row.task_id)) as Record<string, unknown> | undefined;
   return {
     id: asString(row.task_id),
     itemId: asString(row.item_id),
@@ -422,6 +485,9 @@ function taskFromRow(row: Record<string, unknown>): RestockTask {
     lastError: asNullableString(row.last_error),
     createdAt: asString(row.task_created_at),
     updatedAt: asString(row.task_updated_at),
+    pendingApproval: pending?.copy_id && pending.approval_token
+      ? { runId: asString(pending.id), copyId: asString(pending.copy_id), planToken: asString(pending.approval_token) }
+      : null,
   };
 }
 
@@ -514,7 +580,7 @@ export function createTask(input: {
     selected.quantityAvailable === 0
       ? selected.quantitySold
       : selected.quantitySold + selected.quantityAvailable;
-  db.exec("BEGIN IMMEDIATE");
+  const transaction = beginTransaction(db);
   try {
     upsertListing(input.snapshot);
     const existing = db.prepare("SELECT id FROM restock_tasks WHERE item_id = ? AND variation_key = ?").get(
@@ -593,9 +659,9 @@ export function createTask(input: {
       },
       dedupeKey: `task-created:${input.taskId}`,
     });
-    db.exec("COMMIT");
+    commitTransaction(db, transaction);
   } catch (error) {
-    db.exec("ROLLBACK");
+    rollbackTransaction(db, transaction);
     throw error;
   }
   const created = getTask(input.taskId);
@@ -634,8 +700,10 @@ export function addQueuedCopy(input: {
   const db = database();
   const timestamp = now();
   const targetPrice = assertTargetPrice(input.targetPrice);
-  db.exec("BEGIN IMMEDIATE");
+  const transaction = beginTransaction(db);
   try {
+    const queuedCount = asNumber((db.prepare("SELECT COUNT(*) AS count FROM copies WHERE task_id = ? AND status IN ('queued', 'applying', 'failed')").get(input.taskId) as Record<string, unknown>).count);
+    if (queuedCount >= MAX_QUEUED_COPIES) throw new Error(`A listing can line up at most ${MAX_QUEUED_COPIES} copies`);
     upsertListing(input.snapshot);
     const queuePosition = asNumber((db.prepare(
       "SELECT COALESCE(MAX(queue_position), 0) + 1 AS next_position FROM copies WHERE task_id = ?",
@@ -689,7 +757,7 @@ export function addQueuedCopy(input: {
       const selected = input.snapshot.variations.find((variation) => variation.key === current.variationKey) ?? input.snapshot;
       db.prepare(`
         UPDATE restock_tasks SET
-          status = 'active',
+          status = CASE WHEN status = 'paused' THEN 'paused' ELSE 'active' END,
           last_seen_quantity_sold = ?,
           last_seen_quantity_available = ?,
           last_checked_at = ?,
@@ -713,9 +781,9 @@ export function addQueuedCopy(input: {
       },
       dedupeKey: `copy-queued:${input.copyId}`,
     });
-    db.exec("COMMIT");
+    commitTransaction(db, transaction);
   } catch (error) {
-    db.exec("ROLLBACK");
+    rollbackTransaction(db, transaction);
     throw error;
   }
   const updated = getTask(input.taskId);
@@ -727,20 +795,18 @@ export function updateQueuedCopyPrice(taskId: string, copyId: string, targetPric
   const price = assertTargetPrice(targetPrice);
   const db = database();
   const timestamp = now();
-  db.exec("BEGIN IMMEDIATE");
+  const transaction = beginTransaction(db);
   try {
-    const task = db.prepare("SELECT lease_owner, lease_expires_at FROM restock_tasks WHERE id = ?").get(taskId) as Record<string, unknown> | undefined;
-    if (!task) throw new Error("Restock task not found");
-    if (task.lease_owner && asString(task.lease_expires_at) > timestamp) throw new Error("Wait for the current restock check to finish");
+    assertQueueEditable(db, taskId, timestamp, false);
     const result = db.prepare(`
       UPDATE copies SET target_price = ?, updated_at = ?
       WHERE id = ? AND task_id = ? AND status = 'queued'
     `).run(price, timestamp, copyId, taskId);
     if (result.changes !== 1) throw new Error("Queued copy not found or already in use");
     appendActivity({ taskId, type: "queued_price_updated", level: "info", message: price === null ? "Queued copy will keep the live eBay price" : `Queued copy price set to ${price.toFixed(2)}`, details: { copyId, targetPrice: price } });
-    db.exec("COMMIT");
+    commitTransaction(db, transaction);
   } catch (error) {
-    db.exec("ROLLBACK");
+    rollbackTransaction(db, transaction);
     throw error;
   }
   const updated = getTask(taskId);
@@ -752,6 +818,8 @@ function assertQueueEditable(db: ReturnType<typeof database>, taskId: string, ti
   const task = db.prepare("SELECT status, variation_key, lease_owner, lease_expires_at FROM restock_tasks WHERE id = ?").get(taskId) as Record<string, unknown> | undefined;
   if (!task) throw new Error("Restock task not found");
   if (task.lease_owner && asString(task.lease_expires_at) > timestamp) throw new Error("Wait for the current restock check to finish");
+  const unresolved = db.prepare("SELECT 1 FROM handoff_runs WHERE task_id = ? AND copy_id IS NOT NULL AND status IN ('uploading', 'revising', 'publishing', 'failed') LIMIT 1").get(taskId);
+  if (unresolved) throw new OperationError("RECONCILIATION_REQUIRED", "A previous handoff is unconfirmed. Run a check to reconcile eBay before editing the queue.", 409);
   if (lockScheduled && asString(task.status) === "scheduled") throw new Error("Queue is locked during a restock handoff");
   return { variationKey: task.variation_key ? asString(task.variation_key) : null };
 }
@@ -772,7 +840,7 @@ export function updateQueuedCopyDetails(
   }
   const db = database();
   const timestamp = now();
-  db.exec("BEGIN IMMEDIATE");
+  const transaction = beginTransaction(db);
   try {
     const { variationKey } = assertQueueEditable(db, taskId, timestamp, false);
     const hasPhotos = Boolean(db.prepare("SELECT 1 FROM photos WHERE copy_id = ? LIMIT 1").get(copyId));
@@ -797,9 +865,9 @@ export function updateQueuedCopyDetails(
       timestamp, copyId, taskId,
     );
     if (result.changes !== 1) throw new Error("Queued copy not found or already in use");
-    db.exec("COMMIT");
+    commitTransaction(db, transaction);
   } catch (error) {
-    db.exec("ROLLBACK");
+    rollbackTransaction(db, transaction);
     throw error;
   }
   const updated = getTask(taskId);
@@ -810,7 +878,7 @@ export function updateQueuedCopyDetails(
 export function removeQueuedCopy(taskId: string, copyId: string): RestockTask {
   const db = database();
   const timestamp = now();
-  db.exec("BEGIN IMMEDIATE");
+  const transaction = beginTransaction(db);
   try {
     assertQueueEditable(db, taskId, timestamp, true);
     const result = db.prepare(`
@@ -819,9 +887,9 @@ export function removeQueuedCopy(taskId: string, copyId: string): RestockTask {
     `).run(timestamp, copyId, taskId);
     if (result.changes !== 1) throw new Error("Queued copy not found or already in use");
     appendActivity({ taskId, type: "queued_copy_removed", level: "info", message: "Queued copy removed", details: { copyId } });
-    db.exec("COMMIT");
+    commitTransaction(db, transaction);
   } catch (error) {
-    db.exec("ROLLBACK");
+    rollbackTransaction(db, transaction);
     throw error;
   }
   const updated = getTask(taskId);
@@ -844,6 +912,7 @@ export function updateTaskSettings(
   input: { restockDelaySeconds?: number | null; priceRule?: PriceRule | null },
 ): RestockTask {
   const db = database();
+  assertQueueEditable(db, taskId, now(), false);
   const sets: string[] = [];
   const values: Array<string | number | null> = [];
   if (input.restockDelaySeconds !== undefined) {
@@ -865,17 +934,84 @@ export function updateTaskSettings(
   return updated;
 }
 
+export function updateTask(taskId: string, input: {
+  restockDelaySeconds?: number | null;
+  priceRule?: PriceRule | null;
+  order?: string[];
+  prices?: Array<{ copyId: string; targetPrice: number | null }>;
+}): RestockTask {
+  return withDatabaseTransaction(() => {
+    let task: RestockTask | null = null;
+    if (input.restockDelaySeconds !== undefined || input.priceRule !== undefined) task = updateTaskSettings(taskId, input);
+    if (input.order !== undefined) task = reorderQueuedCopies(taskId, input.order);
+    if (input.prices !== undefined) task = setQueuedCopyPrices(taskId, input.prices);
+    if (!task) throw new OperationError("INVALID_INPUT", "Nothing to update");
+    return task;
+  });
+}
+
+export function pauseTask(taskId: string, paused: boolean): RestockTask {
+  return withDatabaseTransaction(() => {
+    const task = getTask(taskId);
+    if (!task) throw new OperationError("NOT_FOUND", "Task not found", 404);
+    const lease = database().prepare("SELECT lease_owner, lease_expires_at FROM restock_tasks WHERE id = ?").get(taskId) as Record<string, unknown>;
+    if (lease.lease_owner && asString(lease.lease_expires_at) > now()) throw new OperationError("TASK_BUSY", "Wait for the current restock check to finish before changing monitoring", 409, true);
+    if ((task.status === "paused") === paused) return task;
+    database().prepare("UPDATE restock_tasks SET status = ?, last_error = NULL, updated_at = ? WHERE id = ?")
+      .run(paused ? "paused" : "active", now(), taskId);
+    appendActivity({ taskId, type: paused ? "task_paused" : "task_resumed", level: "info",
+      message: paused ? "Monitoring paused; no restocks will run for this task" : "Monitoring resumed", details: {} });
+    return getTask(taskId)!;
+  });
+}
+
+export function mutationReceipt<T>(scope: string, key: string, hash: string): T | null {
+  const receipt = database().prepare("SELECT request_hash, response_json FROM mutation_receipts WHERE scope = ? AND request_key = ?")
+    .get(scope, key) as Record<string, unknown> | undefined;
+  if (!receipt) return null;
+  if (receipt.request_hash !== hash) throw new OperationError("IDEMPOTENCY_CONFLICT", "This request ID was already used for a different payload", 409);
+  return JSON.parse(asString(receipt.response_json)) as T;
+}
+
+export function recordMutation<T>(scope: string, key: string, hash: string, action: () => T): { value: T; replayed: boolean } {
+  return withDatabaseTransaction(() => {
+    const replay = mutationReceipt<T>(scope, key, hash);
+    if (replay !== null) return { value: replay, replayed: true };
+    const value = action();
+    database().prepare("INSERT INTO mutation_receipts (scope, request_key, request_hash, response_json, created_at) VALUES (?, ?, ?, ?, ?)")
+      .run(scope, key, hash, JSON.stringify(value), now());
+    return { value, replayed: false };
+  });
+}
+
+export function recordWorkerHeartbeat(heartbeat: WorkerHeartbeat) {
+  database().prepare(`INSERT INTO worker_heartbeats (instance_id, heartbeat_at, payload_json) VALUES (?, ?, ?)
+    ON CONFLICT(instance_id) DO UPDATE SET heartbeat_at = excluded.heartbeat_at, payload_json = excluded.payload_json`)
+    .run(heartbeat.instanceId, heartbeat.heartbeatAt, JSON.stringify(heartbeat));
+  database().prepare("DELETE FROM worker_heartbeats WHERE heartbeat_at < ?")
+    .run(new Date(Date.now() - 7 * 86400_000).toISOString());
+}
+
+export function workerHealth(at = Date.now()): WorkerHealth {
+  const staleAfterSeconds = 20;
+  const rows = database().prepare("SELECT payload_json FROM worker_heartbeats ORDER BY heartbeat_at DESC LIMIT 20").all() as Record<string, unknown>[];
+  const instances = rows.map((row) => {
+    const heartbeat = JSON.parse(asString(row.payload_json)) as WorkerHeartbeat;
+    let alive = false;
+    try { process.kill(heartbeat.pid, 0); alive = true; } catch { /* The worker has exited. */ }
+    return { ...heartbeat, alive, stale: at - Date.parse(heartbeat.heartbeatAt) > staleAfterSeconds * 1000 };
+  });
+  const watchers = instances.filter((worker) => worker.mode === "continuous" && worker.state === "running" && worker.alive && !worker.stale);
+  return { running: watchers.length > 0, healthy: watchers.some((worker) => !worker.lastError), staleAfterSeconds, instances };
+}
+
 /** Replace the order of every queued copy at once (drag-and-drop). */
 export function reorderQueuedCopies(taskId: string, copyIds: string[]): RestockTask {
   const db = database();
   const timestamp = now();
-  db.exec("BEGIN IMMEDIATE");
+  const transaction = beginTransaction(db);
   try {
-    const task = db.prepare("SELECT status, lease_owner, lease_expires_at FROM restock_tasks WHERE id = ?").get(taskId) as Record<string, unknown> | undefined;
-    if (!task) throw new Error("Restock task not found");
-    if (asString(task.status) === "scheduled" || (task.lease_owner && asString(task.lease_expires_at) > timestamp)) {
-      throw new Error("Queue order is locked during a restock handoff");
-    }
+    assertQueueEditable(db, taskId, timestamp, true);
     const rows = db.prepare("SELECT id FROM copies WHERE task_id = ? AND status = 'queued'").all(taskId) as Record<string, unknown>[];
     const current = new Set(rows.map((row) => asString(row.id)));
     if (copyIds.length !== current.size || new Set(copyIds).size !== copyIds.length || copyIds.some((id) => !current.has(id))) {
@@ -884,9 +1020,9 @@ export function reorderQueuedCopies(taskId: string, copyIds: string[]): RestockT
     const update = db.prepare("UPDATE copies SET queue_position = ?, updated_at = ? WHERE id = ? AND task_id = ?");
     copyIds.forEach((id, index) => update.run(index + 1, timestamp, id, taskId));
     appendActivity({ taskId, type: "queued_copy_moved", level: "info", message: "Queued copy order changed", details: { copyIds } });
-    db.exec("COMMIT");
+    commitTransaction(db, transaction);
   } catch (error) {
-    db.exec("ROLLBACK");
+    rollbackTransaction(db, transaction);
     throw error;
   }
   const updated = getTask(taskId);
@@ -898,20 +1034,18 @@ export function reorderQueuedCopies(taskId: string, copyIds: string[]): RestockT
 export function setQueuedCopyPrices(taskId: string, prices: Array<{ copyId: string; targetPrice: number | null }>): RestockTask {
   const db = database();
   const timestamp = now();
-  db.exec("BEGIN IMMEDIATE");
+  const transaction = beginTransaction(db);
   try {
-    const task = db.prepare("SELECT lease_owner, lease_expires_at FROM restock_tasks WHERE id = ?").get(taskId) as Record<string, unknown> | undefined;
-    if (!task) throw new Error("Restock task not found");
-    if (task.lease_owner && asString(task.lease_expires_at) > timestamp) throw new Error("Wait for the current restock check to finish");
+    assertQueueEditable(db, taskId, timestamp, false);
     const update = db.prepare("UPDATE copies SET target_price = ?, updated_at = ? WHERE id = ? AND task_id = ? AND status = 'queued'");
     for (const entry of prices) {
       const result = update.run(assertTargetPrice(entry.targetPrice), timestamp, entry.copyId, taskId);
       if (result.changes !== 1) throw new Error("Queued copy not found or already in use");
     }
     appendActivity({ taskId, type: "queued_price_updated", level: "info", message: `Repriced ${prices.length} queued ${prices.length === 1 ? "copy" : "copies"}`, details: { count: prices.length } });
-    db.exec("COMMIT");
+    commitTransaction(db, transaction);
   } catch (error) {
-    db.exec("ROLLBACK");
+    rollbackTransaction(db, transaction);
     throw error;
   }
   const updated = getTask(taskId);
@@ -922,13 +1056,9 @@ export function setQueuedCopyPrices(taskId: string, prices: Array<{ copyId: stri
 export function moveQueuedCopy(taskId: string, copyId: string, direction: "up" | "down"): RestockTask {
   const db = database();
   const timestamp = now();
-  db.exec("BEGIN IMMEDIATE");
+  const transaction = beginTransaction(db);
   try {
-    const task = db.prepare("SELECT status, lease_owner, lease_expires_at FROM restock_tasks WHERE id = ?").get(taskId) as Record<string, unknown> | undefined;
-    if (!task) throw new Error("Restock task not found");
-    if (asString(task.status) === "scheduled" || (task.lease_owner && asString(task.lease_expires_at) > timestamp)) {
-      throw new Error("Queue order is locked during a restock handoff");
-    }
+    assertQueueEditable(db, taskId, timestamp, true);
     const rows = db.prepare(`
       SELECT id, queue_position FROM copies WHERE task_id = ? AND status = 'queued'
       ORDER BY queue_position ASC, created_at ASC, rowid ASC
@@ -944,9 +1074,9 @@ export function moveQueuedCopy(taskId: string, copyId: string, direction: "up" |
         .run(asNumber(current.queue_position), timestamp, asString(other.id));
       appendActivity({ taskId, type: "queued_copy_moved", level: "info", message: "Queued copy order changed", details: { copyId, direction } });
     }
-    db.exec("COMMIT");
+    commitTransaction(db, transaction);
   } catch (error) {
-    db.exec("ROLLBACK");
+    rollbackTransaction(db, transaction);
     throw error;
   }
   const updated = getTask(taskId);
@@ -1036,7 +1166,7 @@ export function recordObservation(taskId: string, snapshot: ListingSnapshot) {
   const task = getTask(taskId);
   if (!task) throw new Error("Task not found");
   const selected = snapshot.variations.find((variation) => variation.key === task.variationKey) ?? snapshot;
-  db.exec("BEGIN IMMEDIATE");
+  const transaction = beginTransaction(db);
   try {
     upsertListing(snapshot);
     db.prepare(`
@@ -1053,9 +1183,9 @@ export function recordObservation(taskId: string, snapshot: ListingSnapshot) {
       now(),
       taskId,
     );
-    db.exec("COMMIT");
+    commitTransaction(db, transaction);
   } catch (error) {
-    db.exec("ROLLBACK");
+    rollbackTransaction(db, transaction);
     throw error;
   }
 }
@@ -1073,6 +1203,8 @@ export interface HandoffRun {
   status: string;
   executeAfter: string | null;
   approvedAt: string | null;
+  copyId: string | null;
+  approvalToken: string | null;
   ebayPictureUrls: string[];
   error: string | null;
 }
@@ -1096,23 +1228,40 @@ export function getOrCreateHandoffRun(taskId: string, triggerQuantitySold: numbe
     status: asString(row.status),
     executeAfter: asNullableString(row.execute_after),
     approvedAt: asNullableString(row.approved_at),
+    copyId: asNullableString(row.copy_id),
+    approvalToken: asNullableString(row.approval_token),
     ebayPictureUrls: parseJson<string[]>(row.ebay_picture_urls_json, []),
     error: asNullableString(row.error),
   };
 }
 
-/** Approve the restock that is waiting on the seller. Returns false when nothing is waiting. */
-export function approveHandoffRun(taskId: string): boolean {
-  const db = database();
-  const timestamp = now();
-  const result = db.prepare(`
-    UPDATE handoff_runs SET approved_at = ?, status = 'created', error = NULL, updated_at = ?
-    WHERE task_id = ? AND status = 'awaiting_approval'
-  `).run(timestamp, timestamp, taskId);
-  if (result.changes === 0) return false;
-  db.prepare("UPDATE restock_tasks SET status = 'active', updated_at = ? WHERE id = ? AND status = 'awaiting_approval'").run(timestamp, taskId);
-  appendActivity({ taskId, type: "restock_approved", level: "info", message: "You approved the next restock", details: {} });
-  return true;
+export function requestHandoffApproval(task: RestockTask, run: HandoffRun, planToken: string) {
+  database().prepare(`UPDATE handoff_runs SET status = 'awaiting_approval', copy_id = ?, approval_token = ?,
+    approved_at = NULL, execute_after = NULL, error = NULL, updated_at = ? WHERE id = ?`)
+    .run(task.queuedCopy?.id ?? null, planToken, now(), run.id);
+}
+
+/** Compare the reviewed sale and copy inside the same write transaction as approval. */
+export function approveHandoffRun(taskId: string, review: HandoffApproval): boolean {
+  return withDatabaseTransaction(() => {
+    const task = getTask(taskId);
+    if (!task) throw new OperationError("NOT_FOUND", "Listing not found", 404);
+    if (task.status === "paused") throw new OperationError("TASK_PAUSED", "Resume this task before approving a restock", 409);
+    const row = database().prepare("SELECT lease_owner, lease_expires_at FROM restock_tasks WHERE id = ?").get(taskId) as Record<string, unknown>;
+    if (row.lease_owner && asString(row.lease_expires_at) > now()) throw new OperationError("TASK_BUSY", "Wait for the current restock check to finish", 409, true);
+    if (!task.pendingApproval || task.pendingApproval.runId !== review.runId || task.queuedCopy?.id !== review.copyId ||
+      task.pendingApproval.copyId !== review.copyId || task.pendingApproval.planToken !== review.planToken || handoffPlanToken(task) !== review.planToken) {
+      throw new OperationError("STALE_PLAN", "The sale or queued copy changed. Check the task and review its new plan before approving.", 409);
+    }
+    const timestamp = now();
+    const result = database().prepare(`UPDATE handoff_runs SET approved_at = ?, status = 'created', error = NULL, updated_at = ?
+      WHERE id = ? AND task_id = ? AND status = 'awaiting_approval' AND copy_id = ? AND approval_token = ?`)
+      .run(timestamp, timestamp, review.runId, taskId, review.copyId, review.planToken);
+    if (result.changes !== 1) throw new OperationError("STALE_PLAN", "This restock is no longer waiting for that approval", 409);
+    database().prepare("UPDATE restock_tasks SET status = 'active', updated_at = ? WHERE id = ?").run(timestamp, taskId);
+    appendActivity({ taskId, type: "restock_approved", level: "info", message: "You approved the reviewed copy", details: { ...review } });
+    return true;
+  });
 }
 
 export function scheduleHandoffRun(runId: string, executeAfter: string): boolean {
@@ -1125,17 +1274,19 @@ export function scheduleHandoffRun(runId: string, executeAfter: string): boolean
 
 export function updateHandoffRun(
   runId: string,
-  input: { status: string; ebayPictureUrls?: string[]; error?: string | null },
+  input: { status: string; copyId?: string; ebayPictureUrls?: string[]; error?: string | null },
 ) {
   database().prepare(`
     UPDATE handoff_runs SET
       status = ?,
+      copy_id = COALESCE(?, copy_id),
       ebay_picture_urls_json = COALESCE(?, ebay_picture_urls_json),
       error = ?,
       updated_at = ?
     WHERE id = ?
   `).run(
     input.status,
+    input.copyId ?? null,
     input.ebayPictureUrls ? JSON.stringify(input.ebayPictureUrls) : null,
     input.error ?? null,
     now(),
@@ -1160,7 +1311,7 @@ export function completeHandoff(input: {
   if (!task) throw new Error("Task not found");
   const selected = input.snapshot.variations.find((variation) => variation.key === task.variationKey) ?? input.snapshot;
   const timestamp = now();
-  db.exec("BEGIN IMMEDIATE");
+  const transaction = beginTransaction(db);
   try {
     upsertListing(input.snapshot);
     db.prepare(
@@ -1209,9 +1360,9 @@ export function completeHandoff(input: {
       },
       dedupeKey: `restock-complete:${input.runId}`,
     });
-    db.exec("COMMIT");
+    commitTransaction(db, transaction);
   } catch (error) {
-    db.exec("ROLLBACK");
+    rollbackTransaction(db, transaction);
     throw error;
   }
 }

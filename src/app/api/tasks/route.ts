@@ -1,74 +1,47 @@
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
+import { taskCreateSchema } from "@/lib/agent-contract";
 import { createTask, listTasks } from "@/lib/server/database";
+import { beginMutation, formFields } from "@/lib/server/api-mutation";
 import { fetchListing } from "@/lib/server/ebay";
-import { storeTaskImages } from "@/lib/server/storage";
+import { discardStoredImages, storeTaskImages, type StoredImage } from "@/lib/server/storage";
 import { parseTargetPrice } from "@/lib/server/price";
+import { errorResponse, OperationError } from "@/lib/server/operation-error";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function GET() {
-  return NextResponse.json(
-    { tasks: listTasks() },
-    { headers: { "Cache-Control": "no-store" } },
-  );
+  try { return NextResponse.json({ tasks: listTasks() }, { headers: { "Cache-Control": "no-store" } }); }
+  catch (error) { return errorResponse(error); }
 }
 
 export async function POST(request: Request) {
+  let images: StoredImage[] = [];
+  let saved = false;
   try {
     const form = await request.formData();
-    const itemId = String(form.get("itemId") ?? "").trim();
-    const variationKey = String(form.get("variationKey") ?? "").trim() || null;
-    const internalReference = String(form.get("internalReference") ?? "").trim().slice(0, 100);
-    const conditionDescription = String(form.get("conditionDescription") ?? "").trim().slice(0, 1000);
-    const targetPrice = parseTargetPrice(form.get("targetPrice"));
-    const files = form.getAll("photos").filter((value): value is File => value instanceof File);
-
-    const startEmpty = form.get("startEmpty") === "true";
-    if (!startEmpty && !internalReference) {
-      return NextResponse.json({ error: "Add an internal copy reference" }, { status: 400 });
-    }
-    const listing = await fetchListing(itemId);
-    if (!listing.supported) {
-      return NextResponse.json(
-        { error: listing.unsupportedReasons.join(". "), listing },
-        { status: 422 },
-      );
-    }
-    if (listing.variations.length && !listing.variations.some((variation) => variation.key === variationKey)) {
-      return NextResponse.json({ error: "Select a valid variation" }, { status: 400 });
-    }
-    if (!listing.variations.length && variationKey) {
-      return NextResponse.json({ error: "This listing has no variations" }, { status: 400 });
-    }
-    if (startEmpty) {
-      const task = createTask({ taskId: randomUUID(), copyId: null, snapshot: listing, variationKey, internalReference: "", conditionDescription: "", images: [] });
-      return NextResponse.json({ task }, { status: 201 });
-    }
-    if (!variationKey && files.length && !conditionDescription) {
-      return NextResponse.json({ error: "Add the condition note for this copy" }, { status: 400 });
-    }
-    if (!variationKey && !files.length && !listing.imageUrls.length) {
-      return NextResponse.json({ error: "This listing has no photos to reuse. Add photos for this copy." }, { status: 400 });
-    }
+    const input = taskCreateSchema.parse(formFields(form));
+    const mutation = await beginMutation(request, "tasks:create", form);
+    if (mutation.replay) return mutation.replay;
+    if (!input.startEmpty && !input.internalReference) throw new OperationError("INVALID_INPUT", "Add an internal copy reference");
+    const targetPrice = parseTargetPrice(input.targetPrice === undefined || input.targetPrice === null ? null : String(input.targetPrice));
+    const listing = await fetchListing(input.itemId);
+    if (!listing.supported) throw new OperationError("UNSUPPORTED_LISTING", listing.unsupportedReasons.join(". "), 422);
+    const variationKey = input.variationKey ?? null;
+    if (listing.variations.length && !listing.variations.some((variation) => variation.key === variationKey)) throw new OperationError("INVALID_VARIATION", "Select a valid variation");
+    if (!listing.variations.length && variationKey) throw new OperationError("INVALID_VARIATION", "This listing has no variations");
+    const files = form.getAll("photos").filter((file): file is File => file instanceof File);
+    const conditionDescription = input.conditionDescription?.trim() ?? "";
+    if (!input.startEmpty && !variationKey && files.length && !conditionDescription) throw new OperationError("INVALID_INPUT", "Add the condition note for this copy");
+    if (!input.startEmpty && !variationKey && !files.length && !listing.imageUrls.length) throw new OperationError("INVALID_INPUT", "This listing has no photos to reuse. Add photos for this copy.");
     const taskId = randomUUID();
-    const copyId = randomUUID();
-    const images = files.length ? await storeTaskImages(taskId, copyId, files) : [];
-    const task = createTask({
-      taskId,
-      copyId,
-      snapshot: listing,
-      variationKey,
-      internalReference,
-      conditionDescription,
-      targetPrice,
-      images,
-    });
-    return NextResponse.json({ task }, { status: 201 });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Could not create the restock task";
-    const conflict = message.includes("already exists");
-    return NextResponse.json({ error: message }, { status: conflict ? 409 : message.includes("price") ? 400 : 500 });
-  }
+    const copyId = input.startEmpty ? null : randomUUID();
+    images = copyId && files.length ? await storeTaskImages(taskId, copyId, files) : [];
+    const response = mutation.commit(() => ({ task: createTask({ taskId, copyId, snapshot: listing, variationKey,
+      internalReference: input.internalReference ?? "", conditionDescription, targetPrice, images }) }), 201);
+    saved = response.headers.get("Idempotency-Replayed") !== "true";
+    return response;
+  } catch (error) { return errorResponse(error); }
+  finally { if (!saved) discardStoredImages(images); }
 }

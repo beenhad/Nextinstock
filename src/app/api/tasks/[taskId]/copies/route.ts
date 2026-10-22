@@ -1,87 +1,54 @@
 import { randomUUID } from "node:crypto";
-import { NextResponse } from "next/server";
+import { copyAddSchema } from "@/lib/agent-contract";
 import { MAX_QUEUED_COPIES, addQueuedCopy, getTask } from "@/lib/server/database";
+import { beginMutation, formFields } from "@/lib/server/api-mutation";
 import { fetchListing } from "@/lib/server/ebay";
-import { storeTaskImages } from "@/lib/server/storage";
+import { discardStoredImages, storeTaskImages, type StoredImage } from "@/lib/server/storage";
 import { parseTargetPrice } from "@/lib/server/price";
+import { errorResponse, OperationError } from "@/lib/server/operation-error";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-/**
- * Queue copies. With photos: one distinct copy (condition note required on single listings).
- * Without photos: `count` identical copies that reuse the live listing photos; optional
- * `prices` (JSON array, one per copy) lets a price rule set each restock price.
- */
-export async function POST(
-  request: Request,
-  context: { params: Promise<{ taskId: string }> },
-) {
+export async function POST(request: Request, context: { params: Promise<{ taskId: string }> }) {
+  const images: StoredImage[] = [];
+  let saved = false;
   try {
     const { taskId } = await context.params;
-    const current = getTask(taskId);
-    if (!current) return NextResponse.json({ error: "Task not found" }, { status: 404 });
     const form = await request.formData();
-    const internalReference = String(form.get("internalReference") ?? "").trim().slice(0, 100);
-    const conditionDescription = String(form.get("conditionDescription") ?? "").trim().slice(0, 1000);
-    const files = form.getAll("photos").filter((value): value is File => value instanceof File);
-    const count = files.length ? 1 : Math.trunc(Number(form.get("count") ?? 1));
-    const rawDelay = form.get("releaseDelaySeconds");
-    const releaseDelaySeconds = rawDelay === null || rawDelay === "" ? null : Number(rawDelay);
-    const needsApproval = form.get("needsApproval") === "true";
-    const startIndex = form.get("startIndex") === null ? null : Math.max(1, Math.trunc(Number(form.get("startIndex"))) || 1);
-    if (!internalReference) {
-      return NextResponse.json({ error: "Add a reference for this copy" }, { status: 400 });
-    }
-    if (!Number.isFinite(count) || count < 1 || count > 50) {
-      return NextResponse.json({ error: "Add between 1 and 50 copies at a time" }, { status: 400 });
-    }
-    if (current.queuedCopies.length + count > MAX_QUEUED_COPIES) {
-      return NextResponse.json({ error: `A listing can line up at most ${MAX_QUEUED_COPIES} copies` }, { status: 400 });
-    }
-    if (!current.variationKey && files.length && !conditionDescription) {
-      return NextResponse.json({ error: "Add the condition note for this copy" }, { status: 400 });
-    }
-    let prices: Array<number | null>;
-    const rawPrices = form.get("prices");
-    if (rawPrices) {
-      const parsed = JSON.parse(String(rawPrices)) as unknown;
-      if (!Array.isArray(parsed) || parsed.length !== count) {
-        return NextResponse.json({ error: "Send one price per copy" }, { status: 400 });
-      }
-      prices = parsed.map((value) => parseTargetPrice(value === null ? null : String(value)));
-    } else {
-      const single = parseTargetPrice(form.get("targetPrice"));
-      prices = Array.from({ length: count }, () => single);
-    }
-
+    const input = copyAddSchema.parse(formFields(form));
+    const mutation = await beginMutation(request, `copies:add:${taskId}`, form);
+    if (mutation.replay) return mutation.replay;
+    const current = getTask(taskId);
+    if (!current) throw new OperationError("NOT_FOUND", "Task not found", 404);
+    const files = form.getAll("photos").filter((file): file is File => file instanceof File);
+    const count = input.count ?? 1;
+    if (files.length && count !== 1) throw new OperationError("INVALID_INPUT", "A copy with its own photos must be added one at a time");
+    if (current.queuedCopies.length + count > MAX_QUEUED_COPIES) throw new OperationError("QUEUE_FULL", `A listing can line up at most ${MAX_QUEUED_COPIES} copies`);
+    const conditionDescription = input.conditionDescription?.trim() ?? "";
+    if (!current.variationKey && files.length && !conditionDescription) throw new OperationError("INVALID_INPUT", "Add the condition note for this copy");
+    const toPrice = (value: string | number | null | undefined) => parseTargetPrice(value === undefined || value === null ? null : String(value));
+    const prices = input.prices?.map(toPrice) ?? Array.from({ length: count }, () => toPrice(input.targetPrice));
+    if (prices.length !== count) throw new OperationError("INVALID_INPUT", "Send one price per copy");
     const listing = await fetchListing(current.itemId);
-    if (!listing.supported) {
-      return NextResponse.json({ error: listing.unsupportedReasons.join(". ") }, { status: 422 });
-    }
-    if (!current.variationKey && !files.length && !listing.imageUrls.length) {
-      return NextResponse.json({ error: "This listing has no photos to reuse. Add photos for this copy." }, { status: 400 });
-    }
-    let task = current;
+    if (!listing.supported) throw new OperationError("UNSUPPORTED_LISTING", listing.unsupportedReasons.join(". "), 422);
+    if (!current.variationKey && !files.length && !listing.imageUrls.length) throw new OperationError("INVALID_INPUT", "This listing has no photos to reuse. Add photos for this copy.");
+    const entries: Array<{ copyId: string; images: StoredImage[]; internalReference: string; targetPrice: number | null }> = [];
     for (let index = 0; index < count; index += 1) {
       const copyId = randomUUID();
-      const images = files.length ? await storeTaskImages(taskId, copyId, files) : [];
-      task = addQueuedCopy({
-        taskId,
-        copyId,
-        snapshot: listing,
-        internalReference: count > 1 || startIndex !== null ? `${internalReference}-${(startIndex ?? 1) + index}`.slice(0, 100) : internalReference,
-        conditionDescription,
-        targetPrice: prices[index],
-        releaseDelaySeconds: releaseDelaySeconds !== null && Number.isFinite(releaseDelaySeconds) ? releaseDelaySeconds : null,
-        needsApproval,
-        grade: String(form.get("grade") ?? "") || null,
-        images,
-      });
+      const stored = files.length ? await storeTaskImages(taskId, copyId, files) : [];
+      images.push(...stored);
+      entries.push({ copyId, images: stored, internalReference: count > 1 || input.startIndex !== undefined
+        ? `${input.internalReference}-${(input.startIndex ?? 1) + index}` : input.internalReference, targetPrice: prices[index] });
     }
-    return NextResponse.json({ task }, { status: 201 });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Could not queue the copy";
-    return NextResponse.json({ error: message }, { status: /price|JSON/i.test(message) ? 400 : 500 });
-  }
+    const response = mutation.commit(() => {
+      let task = current;
+      for (const entry of entries) task = addQueuedCopy({ taskId, snapshot: listing, ...entry, conditionDescription,
+        releaseDelaySeconds: input.releaseDelaySeconds, needsApproval: input.needsApproval, grade: input.grade });
+      return { task };
+    }, 201);
+    saved = response.headers.get("Idempotency-Replayed") !== "true";
+    return response;
+  } catch (error) { return errorResponse(error); }
+  finally { if (!saved) discardStoredImages(images); }
 }

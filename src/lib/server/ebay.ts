@@ -8,6 +8,18 @@ const EBAY_MEDIA_IMAGE_URL =
   "https://apim.ebay.com/commerce/media/v1_beta/image/create_image_from_file";
 const ACCESS_TOKEN_SKEW_MS = 60_000;
 
+const EBAY_REQUEST_TIMEOUT_MS = 30_000;
+let workerShutdownSignal: AbortSignal | undefined;
+
+export function setEbayWorkerShutdownSignal(signal: AbortSignal) {
+  workerShutdownSignal = signal;
+}
+
+async function fetchEbay(url: string, init: RequestInit): Promise<Response> {
+  const timeout = AbortSignal.timeout(EBAY_REQUEST_TIMEOUT_MS);
+  return fetch(url, { ...init, signal: workerShutdownSignal ? AbortSignal.any([timeout, workerShutdownSignal]) : timeout });
+}
+
 export const EBAY_WRITE_SCOPE = "https://api.ebay.com/oauth/api_scope/sell.inventory";
 export const EBAY_OAUTH_SCOPES = [
   "https://api.ebay.com/oauth/api_scope",
@@ -131,7 +143,7 @@ async function parseFailure(response: Response): Promise<Error> {
 async function freshAccessToken(): Promise<string> {
   const credentials = credentialsOrThrow();
   const basic = Buffer.from(`${credentials.appId}:${credentials.certId}`).toString("base64");
-  const response = await fetch(EBAY_TOKEN_URL, {
+  const response = await fetchEbay(EBAY_TOKEN_URL, {
     method: "POST",
     cache: "no-store",
     headers: {
@@ -173,7 +185,7 @@ export async function accessToken(): Promise<string> {
 
 export async function callTradingApi(callName: string, xml: string): Promise<string> {
   const token = await accessToken();
-  const response = await fetch(EBAY_TRADING_API_URL, {
+  const response = await fetchEbay(EBAY_TRADING_API_URL, {
     method: "POST",
     cache: "no-store",
     headers: {
@@ -358,7 +370,7 @@ export async function uploadImageToEbay(input: {
     new Blob([new Uint8Array(input.buffer)], { type: input.mimeType }),
     input.filename,
   );
-  const response = await fetch(EBAY_MEDIA_IMAGE_URL, {
+  const response = await fetchEbay(EBAY_MEDIA_IMAGE_URL, {
     method: "POST",
     cache: "no-store",
     headers: {
@@ -486,7 +498,7 @@ export async function exchangeAuthorizationCode(code: string): Promise<AccessTok
     throw new Error("eBay application credentials are incomplete");
   }
   const basic = Buffer.from(`${credentials.appId}:${credentials.certId}`).toString("base64");
-  const response = await fetch(EBAY_TOKEN_URL, {
+  const response = await fetchEbay(EBAY_TOKEN_URL, {
     method: "POST",
     cache: "no-store",
     headers: {

@@ -12,3 +12,5 @@ Keep seller data outside the project folder through `npm run setup:local`. Prese
 Ask the seller to enter eBay credentials and Discord webhook URLs directly into the local file or Settings UI. Never request those secrets in chat, print them, or commit them. Keep eBay write mode at `dry-run` until the seller explicitly chooses a controlled live trial and reviews its plan. A Discord test message proves delivery; it does not prove an eBay sale trigger.
 
 Report which checks passed, which required seller action, and whether any live eBay handoff was independently confirmed.
+
+For ongoing operation, use `skills/nextinstock-operations/SKILL.md` in the repository. Verify the app and continuous worker separately with `npm run --silent agent -- status`; a working page or one manual worker tick does not prove monitoring is running.
