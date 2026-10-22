@@ -4,7 +4,7 @@ import { ebayConsentUrl } from "@/lib/server/ebay";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
     const state = crypto.randomUUID();
     const response = NextResponse.redirect(ebayConsentUrl(state));
@@ -18,8 +18,7 @@ export async function GET() {
       maxAge: 10 * 60,
     });
     return response;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Could not start eBay authorization";
-    return NextResponse.json({ error: message }, { status: 500 });
+  } catch {
+    return NextResponse.redirect(new URL("/tool?ebay=setup-required", request.url));
   }
 }

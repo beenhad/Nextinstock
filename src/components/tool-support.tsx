@@ -46,7 +46,7 @@ export function ToolSupport({ status, onNewTask, onSettings }: {
             <h2>One listing. A queue of real copies. One unit live at a time.</h2>
             <p>Nextinstock watches the eBay listing or variation you choose. When a sale takes its available quantity to zero, it waits, applies the next queued copy, and returns one unit to stock when live writes are authorized.</p>
             <div className="support-actions">
-              <button type="button" onClick={onNewTask}>Create a restock task <ArrowRight size={16} /></button>
+              <button type="button" onClick={onNewTask}>Add a listing <ArrowRight size={16} /></button>
               <button type="button" className="support-secondary" onClick={onSettings}>Check connection</button>
             </div>
             <ol className="support-steps">
@@ -101,7 +101,10 @@ export function ToolSupport({ status, onNewTask, onSettings }: {
             <div className="support-section-heading"><Bell size={20} /><div><h2>Activity & optional alerts</h2><p>See what the worker saw and what it did.</p></div></div>
             <p>Activity records task setup, worker checks, restock plans, holds, failures, and completed handoffs. The task row shows whether a copy is queued, scheduled, ready in dry-run, or needs attention.</p>
             <dl className="support-status-list">
-              <div><dt>Active</dt><dd>Watching for the selected target to sell through.</dd></div>
+              <div><dt>Watching for a sale</dt><dd>The listing is armed and the continuous local watcher is healthy.</dd></div>
+              <div><dt>Ready · watcher offline</dt><dd>The queue is ready. Start the app and watcher to check for sales.</dd></div>
+              <div><dt>Paused</dt><dd>Queued copies stay saved; monitoring and manual checks wait until you resume.</dd></div>
+              <div><dt>Waiting for your OK</dt><dd>Review the next copy, then choose Approve next copy. Test mode still prevents eBay changes.</dd></div>
               <div><dt>Restock queued</dt><dd>A qualifying sale happened; the zero-stock hold is running.</dd></div>
               <div><dt>Restocking</dt><dd>The worker is applying and verifying the next copy.</dd></div>
               <div><dt>Dry-run ready</dt><dd>The handoff plan is ready; eBay was not changed.</dd></div>

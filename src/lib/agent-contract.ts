@@ -24,6 +24,7 @@ export const copyAddSchema = z.strictObject({
   count: z.number().int().min(1).max(25).optional(),
   prices: z.array(price).max(25).optional(),
   startIndex: z.number().int().positive().optional(),
+  afterCopyId: id.optional().describe("Insert after this queued copy atomically; omitted appends to the queue."),
   releaseDelaySeconds: delay.optional(),
   needsApproval: z.boolean().optional(),
   grade: grade.optional(),

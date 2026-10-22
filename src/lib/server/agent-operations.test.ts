@@ -104,6 +104,27 @@ test("agent operations preserve inventory and approval identity across failures 
   });
 
   let review: HandoffApproval;
+  await t.test("inserting copies after an anchor is atomic, ordered, and replayable", async () => {
+    const setup = await tasks.POST(new Request("http://localhost/api/tasks", { method: "POST", headers: { "Idempotency-Key": "insert-task" }, body: form({ itemId: "900000000997", startEmpty: "true" }) }));
+    const target = (await setup.json()).task as RestockTask;
+    const targetContext = { params: Promise.resolve({ taskId: target.id }) };
+    const insert = (key: string, fields: Record<string, string>) => copies.POST(new Request("http://localhost/api/test", { method: "POST", headers: { "Idempotency-Key": key }, body: form(fields) }), targetContext);
+    await insert("insert-seed", { internalReference: "BASE", count: "2" });
+    const anchor = getTask(target.id)!.queuedCopies[0].id;
+    const fields = { internalReference: "MIDDLE", count: "2", afterCopyId: anchor };
+    const inserted = await insert("insert-middle", fields);
+    assert.equal(inserted.status, 201);
+    assert.deepEqual(getTask(target.id)!.queuedCopies.map((copy) => copy.internalReference), ["BASE-1", "MIDDLE-1", "MIDDLE-2", "BASE-2"]);
+    assert.equal((await (await insert("insert-middle", fields)).json()).replayed, true);
+    assert.equal(getTask(target.id)!.queuedCopies.length, 4);
+    const eventCount = listActivity().length;
+    const stale = await insert("insert-stale", { internalReference: "LOST", afterCopyId: "missing-anchor" });
+    assert.equal(stale.status, 409);
+    assert.equal((await stale.json()).code, "QUEUE_CHANGED");
+    assert.equal(getTask(target.id)!.queuedCopies.length, 4);
+    assert.equal(listActivity().length, eventCount, "a rejected insertion leaves no copy or activity behind");
+  });
+
   await t.test("reordering after review rejects the stale approval", async () => {
     const checked = await check.POST(request({}, "check-1", "POST"), context);
     const result = (await checked.json()).result;

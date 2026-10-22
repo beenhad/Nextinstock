@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { copyAddSchema } from "@/lib/agent-contract";
-import { MAX_QUEUED_COPIES, addQueuedCopy, getTask } from "@/lib/server/database";
+import { MAX_QUEUED_COPIES, addQueuedCopy, getTask, reorderQueuedCopies } from "@/lib/server/database";
 import { beginMutation, formFields } from "@/lib/server/api-mutation";
 import { fetchListing } from "@/lib/server/ebay";
 import { discardStoredImages, storeTaskImages, type StoredImage } from "@/lib/server/storage";
@@ -42,9 +42,14 @@ export async function POST(request: Request, context: { params: Promise<{ taskId
         ? `${input.internalReference}-${(input.startIndex ?? 1) + index}` : input.internalReference, targetPrice: prices[index] });
     }
     const response = mutation.commit(() => {
-      let task = current;
+      let task = getTask(taskId);
+      if (!task) throw new OperationError("NOT_FOUND", "Task not found", 404);
+      const existingOrder = task.queuedCopies.map((copy) => copy.id);
+      const anchor = input.afterCopyId ? existingOrder.indexOf(input.afterCopyId) : -1;
+      if (input.afterCopyId && anchor < 0) throw new OperationError("QUEUE_CHANGED", "That copy is no longer queued. Refresh the listing and try again.", 409);
       for (const entry of entries) task = addQueuedCopy({ taskId, snapshot: listing, ...entry, conditionDescription,
         releaseDelaySeconds: input.releaseDelaySeconds, needsApproval: input.needsApproval, grade: input.grade });
+      if (input.afterCopyId) task = reorderQueuedCopies(taskId, [...existingOrder.slice(0, anchor + 1), ...entries.map((entry) => entry.copyId), ...existingOrder.slice(anchor + 1)]);
       return { task };
     }, 201);
     saved = response.headers.get("Idempotency-Replayed") !== "true";

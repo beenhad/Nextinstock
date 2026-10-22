@@ -12,18 +12,20 @@ import {
 } from "@dnd-kit/core";
 import { SortableContext, rectSortingStrategy, sortableKeyboardCoordinates, useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { ArrowLeft, Camera, Check, ImagePlus, LoaderCircle, Minus, Pause, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, ArrowRight, Camera, Check, ExternalLink, ImagePlus, LoaderCircle, Minus, Pause, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import {
-  useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
+  createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type DragEvent as ReactDragEvent, type ReactNode,
 } from "react";
-import type { CopyGrade, QueuedCopy, RestockTask } from "@/lib/types";
+import type { CopyGrade, QueuedCopy, RestockTask, SystemStatus } from "@/lib/types";
+import { durationLabel, listingState, validPriceInput } from "@/lib/tool-state";
 import {
   GRADES, WAIT_OPTIONS, waitLabel,
   type DistinctCopy, type IdenticalCopies, type QueueAction, type TaskPatch,
 } from "./tool-actions";
 
 const MAX_COPIES = 25;
+const DefaultHold = createContext(60);
 
 type Unit =
   | { kind: "copy"; id: string; copy: QueuedCopy; start: number }
@@ -100,7 +102,7 @@ function densityFor(units: number, width: number): Density {
 function timingOf(copy: QueuedCopy): { kind: "now" | "wait" | "ask"; label: string; short: string } {
   if (copy.needsApproval) return { kind: "ask", label: "ask me", short: "ask" };
   if (copy.releaseDelaySeconds !== null) return { kind: "wait", label: `wait ${waitLabel(copy.releaseDelaySeconds)}`, short: waitLabel(copy.releaseDelaySeconds) };
-  return { kind: "now", label: "right away", short: "" };
+  return { kind: "now", label: "default hold", short: "" };
 }
 
 function priceSpan(copies: QueuedCopy[], live: number | null, currency: string) {
@@ -111,7 +113,7 @@ function priceSpan(copies: QueuedCopy[], live: number | null, currency: string) 
   return low === high ? money(low, currency) : `${money(low, currency)}–${money(high, currency).replace(/^\$/, "")}`;
 }
 
-export function ReleaseLine({ task, busy, actions }: { task: RestockTask; busy: boolean; actions: ReleaseLineActions }) {
+export function ReleaseLine({ task, busy, saving, status, onActivity, actions }: { task: RestockTask; busy: boolean; saving: boolean; status: SystemStatus | null; onActivity: () => void; actions: ReleaseLineActions }) {
   const variation = task.listing.variations.find((candidate) => candidate.key === task.variationKey);
   const currency = variation?.currency ?? task.listing.currency;
   const live = variation?.price ?? task.listing.price;
@@ -135,6 +137,8 @@ export function ReleaseLine({ task, busy, actions }: { task: RestockTask; busy: 
   const size = densityFor(units.length, lineWidth);
   const locked = task.status === "scheduled" || task.status === "processing";
   const full = copies.length >= MAX_COPIES;
+  const available = variation?.quantityAvailable ?? task.listing.quantityAvailable;
+  const state = listingState(task, Boolean(status?.worker?.healthy));
   const isVariation = Boolean(task.variationKey);
 
   const [selection, setSelection] = useState<Selection>(() => (copies.length ? null : { type: "add" }));
@@ -231,7 +235,7 @@ export function ReleaseLine({ task, busy, actions }: { task: RestockTask; busy: 
     ? "Nothing lined up yet. If this one sells now, the listing stays sold out."
     : `${copies.length} ${copies.length === 1 ? "copy" : "copies"} lined up. That covers the next ${copies.length} ${copies.length === 1 ? "sale" : "sales"}.`;
 
-  return <section className="rl">
+  return <DefaultHold value={task.restockDelaySeconds ?? status?.restockDelaySeconds ?? 60}><section className="rl">
     <div className="rl-crumbs"><button type="button" className="rl-back" onClick={actions.onBack}><ArrowLeft size={16} aria-hidden="true" /> Listings</button></div>
     <header className="rl-head">
       {livePhoto ? <img src={livePhoto} alt="" /> : <span className="rl-head-blank" />}
@@ -244,18 +248,24 @@ export function ReleaseLine({ task, busy, actions }: { task: RestockTask; busy: 
           <span>{variation?.quantitySold ?? task.listing.quantitySold} sold</span>
         </p>
       </div>
-      <ListingState task={task} />
-      <button type="button" className="rl-icon" onClick={() => void actions.onTogglePaused()} disabled={busy}
-        aria-pressed={task.status === "paused"} title={task.status === "paused" ? "Resume monitoring; overdue restocks may become eligible" : "Pause monitoring"}
-        aria-label={task.status === "paused" ? "Resume monitoring" : "Pause monitoring"}>
-        {task.status === "paused" ? <Play size={17} aria-hidden="true" /> : <Pause size={17} aria-hidden="true" />}
-      </button>
-      <button type="button" className="rl-icon" onClick={actions.onCheck} disabled={busy || task.status === "paused"} title="Check eBay now" aria-label="Check eBay now">
-        <RefreshCw size={17} className={busy ? "spin" : ""} />
-      </button>
+      <div className="rl-head-actions">
+        <span className={`rl-state ${state.tone}`}><i aria-hidden="true" />{state.label}</span>
+        <div>
+          <button type="button" className="rl-quiet" onClick={() => void actions.onTogglePaused()} disabled={busy || saving}
+            title={task.status === "paused" ? "Resume monitoring; overdue restocks may become eligible" : "Pause monitoring"}>
+            {task.status === "paused" ? <Play size={15} aria-hidden="true" /> : <Pause size={15} aria-hidden="true" />}{task.status === "paused" ? "Resume" : "Pause"}
+          </button>
+          <button type="button" className="rl-quiet" onClick={actions.onCheck} disabled={busy || saving || task.status === "paused" || !status?.ebayConfigured} title={task.status === "paused" ? "Resume this listing before checking" : status?.liveWritesAuthorized ? "Check eBay; an eligible copy may go live" : "Check eBay and prepare a test plan"}>
+            <RefreshCw size={15} className={busy ? "spin" : ""} aria-hidden="true" />{busy ? "Checking…" : "Check now"}
+          </button>
+        </div>
+      </div>
     </header>
 
-    {awaiting && copies[0] && <ApproveBar copy={copies[0]} onApprove={actions.onApprove} />}
+    {(task.status === "error" || task.status === "attention") && task.lastError && <div className="rl-result" role="status"><AlertTriangle size={18} aria-hidden="true" /><div><strong>This listing needs attention</strong><p>{task.lastError}</p></div><button type="button" className="rl-quiet" onClick={onActivity}>View activity <ArrowRight size={14} /></button></div>}
+    {awaiting && copies[0] && <ApproveBar copy={copies[0]} disabled={saving || busy} live={Boolean(status?.liveWritesAuthorized)} onApprove={actions.onApprove} />}
+    {task.status === "paused" && <p className="rl-context">Paused · Your queue is saved. Resume when you want checks and restocks to continue.</p>}
+    {task.status === "dry_run_ready" && <p className="rl-context">Test plan ready · eBay has not changed. Review the next copy before enabling live restocks in Settings.</p>}
     {locked && <p className="rl-locked">A restock is running. You can edit again in a moment.</p>}
 
     <div className={`rl-canvas is-${size}`} ref={canvasRef}>
@@ -270,10 +280,10 @@ export function ReleaseLine({ task, busy, actions }: { task: RestockTask; busy: 
       <DndContext id={`release-line-${task.id}`} sensors={sensors} collisionDetection={closestCenter} onDragStart={(event) => setDragging(String(event.active.id))} onDragEnd={dragEnd} onDragCancel={() => setDragging(null)}>
         <ol className="rl-flow" aria-label="Release order, first to sell on the left">
           <li className="rl-item">
-            <div className="rl-node is-live" data-key="node-live" key={`${livePhoto}-${live}`}>
-              <span className="rl-tile">{livePhoto ? <img src={livePhoto} alt="" draggable={false} /> : null}<span className="rl-flag">On eBay now</span></span>
+            <div className={`rl-node is-live ${available === 0 ? "is-sold-out" : ""}`} data-key="node-live" key={`${livePhoto}-${live}`}>
+              <span className="rl-tile">{livePhoto ? <img src={livePhoto} alt="" draggable={false} /> : null}<span className="rl-flag">{available > 0 ? "On eBay now" : "Sold out"}</span></span>
               <span className="rl-price">{money(live, currency)}</span>
-              <span className="rl-sub">Selling now</span>
+              <span className="rl-sub">{available > 0 ? "Selling now" : "0 available"}</span>
             </div>
           </li>
           <SortableContext items={units.map((unit) => unit.id)} strategy={rectSortingStrategy} disabled={locked}>
@@ -300,9 +310,10 @@ export function ReleaseLine({ task, busy, actions }: { task: RestockTask; busy: 
               type="button"
               className={`rl-node is-add ${selection?.type === "add" || selection?.type === "new" ? "is-selected" : ""} ${copies.length === 0 ? "is-invite" : ""}`}
               data-key="node-add"
-              disabled={full || locked}
+              disabled={full || locked || saving}
               onClick={() => setSelection(selection?.type === "add" || selection?.type === "new" ? null : { type: "add" })}
               aria-expanded={selection?.type === "add" || selection?.type === "new"}
+              aria-label={full ? "Queue full: 25 copies" : "Add a copy"}
             >
               <span className="rl-tile"><Plus size={size === "xs" ? 18 : 28} strokeWidth={1.75} aria-hidden="true" /></span>
               <span className="rl-sub">{full ? `${MAX_COPIES} max` : copies.length === 0 ? "Add the next one" : "Add"}</span>
@@ -323,6 +334,7 @@ export function ReleaseLine({ task, busy, actions }: { task: RestockTask; busy: 
             isVariation={isVariation}
             onDifferent={() => setSelection({ type: "new" })}
             onSame={() => void addSame(1)}
+            busy={saving}
             onClose={() => setSelection(null)}
           />}
           {selection.type === "new" && <NewCopyForm
@@ -345,7 +357,7 @@ export function ReleaseLine({ task, busy, actions }: { task: RestockTask; busy: 
             count={copies.length}
             live={live}
             currency={currency}
-            locked={locked}
+            locked={locked || saving}
             onAction={(body) => actions.onQueueAction(selectedUnit.copy.id, body)}
             onClose={() => setSelection(null)}
           />}
@@ -357,7 +369,7 @@ export function ReleaseLine({ task, busy, actions }: { task: RestockTask; busy: 
             currency={currency}
             isVariation={isVariation}
             locked={locked}
-            canAdd={!full}
+            canAdd={!full && !saving}
             onAddOne={() => void addSame(1, selectedUnit.copies.at(-1))}
             onQueueAction={actions.onQueueAction}
             onPatch={actions.onPatch}
@@ -374,30 +386,16 @@ export function ReleaseLine({ task, busy, actions }: { task: RestockTask; busy: 
         </div>
       </div>}
     </div>
-  </section>;
+    <footer className="rl-meta"><span>{copies.length} of {MAX_COPIES} queue spaces used</span><span>{task.lastCheckedAt ? <>Last eBay check <time dateTime={task.lastCheckedAt}>{new Date(task.lastCheckedAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</time></> : "No worker check yet"}</span><a href={task.listing.listingUrl} target="_blank" rel="noreferrer">View on eBay <ExternalLink size={13} aria-hidden="true" /></a></footer>
+  </section></DefaultHold>;
 }
 
-function ListingState({ task }: { task: RestockTask }) {
-  const map: Record<string, [string, string]> = {
-    active: ["is-ok", task.queuedCopies.length ? "Watching for a sale" : "Nothing lined up"],
-    scheduled: ["is-busy", "Restock coming up"],
-    processing: ["is-busy", "Restocking now"],
-    awaiting_approval: ["is-wait", "Waiting for your OK"],
-    dry_run_ready: ["is-wait", "Test run ready"],
-    attention: ["is-wait", "Needs a look"],
-    error: ["is-bad", "Something went wrong"],
-    paused: ["is-off", "Paused"],
-  };
-  const [tone, label] = map[task.status] ?? map.active;
-  return <span className={`rl-state ${task.status === "active" && !task.queuedCopies.length ? "is-wait" : tone}`}><i aria-hidden="true" />{label}</span>;
-}
-
-function ApproveBar({ copy, onApprove }: { copy: QueuedCopy; onApprove: () => Promise<boolean> }) {
+function ApproveBar({ copy, live, disabled, onApprove }: { copy: QueuedCopy; live: boolean; disabled: boolean; onApprove: () => Promise<boolean> }) {
   const [busy, setBusy] = useState(false);
   return <div className="rl-approve" role="status">
-    <span><strong>It sold.</strong> {copy.internalReference} is ready to go up when you say so.</span>
-    <button type="button" className="rl-primary" disabled={busy} onClick={async () => { setBusy(true); await onApprove(); setBusy(false); }}>
-      {busy ? <LoaderCircle size={15} className="spin" /> : <Check size={15} />} Put it up
+    <span><strong>Review the next copy.</strong> {copy.internalReference} is waiting for your approval.<small>{live ? "Approval lets the watcher restock this exact copy when eligible." : "Test mode is on. Approval will not publish a restock."}</small></span>
+    <button type="button" className="rl-primary" disabled={busy || disabled} onClick={async () => { setBusy(true); try { await onApprove(); } finally { setBusy(false); } }}>
+      {busy ? <LoaderCircle size={15} className="spin" /> : <Check size={15} />} Approve next copy
     </button>
   </div>;
 }
@@ -428,6 +426,7 @@ function SortableUnit({ unit, size, live, livePhoto, currency, selected, linkSel
       data-key={`node-${unit.id}`}
       onClick={onSelect}
       {...attributes}
+      aria-label={unit.kind === "run" ? `Edit ${unit.copies.length} ${unit.copies.length === 1 ? "copy" : "copies"} with the listing photos, starting at ${first.internalReference}` : `Edit copy ${unit.start + 1}: ${first.internalReference}`}
       aria-pressed={selected}
       {...listeners}
     >
@@ -464,8 +463,8 @@ function NodeFace({ unit, live, livePhoto, currency, lifted = false }: {
 function Chips<T extends string>({ value, options, onChange, disabled }: {
   value: T | null; options: Array<{ value: T; label: ReactNode }>; onChange: (value: T) => void; disabled?: boolean;
 }) {
-  return <div className="rl-chips" role="radiogroup">
-    {options.map((option) => <button key={option.value} type="button" role="radio" aria-checked={value === option.value}
+  return <div className="rl-chips" role="group">
+    {options.map((option) => <button key={option.value} type="button" aria-pressed={value === option.value}
       className={value === option.value ? "is-on" : ""} disabled={disabled} onClick={() => onChange(option.value)}>{option.label}</button>)}
   </div>;
 }
@@ -477,41 +476,51 @@ function PriceInput({ value, live, currency, disabled, onCommit, autoFocus = fal
   const saved = value === null ? "" : value.toFixed(2);
   const [draft, setDraft] = useState(saved);
   const [flash, setFlash] = useState(false);
+  const [error, setError] = useState("");
+  const errorId = useId();
+  const cancelled = useRef(false);
+  const flashTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(flashTimer.current), []);
   useEffect(() => setDraft(saved), [saved]);
   async function commit() {
+    if (cancelled.current) { cancelled.current = false; return; }
     const trimmed = draft.trim();
     if (trimmed === saved) return;
     const number = Number(trimmed);
-    if (trimmed && (!Number.isFinite(number) || number <= 0)) { setDraft(saved); return; }
+    if (!validPriceInput(trimmed)) { setError("Use 0.01–999,999.99 with up to two decimal places."); return; }
     const normalized = trimmed ? number.toFixed(2) : "";
     setDraft(normalized);
     const ok = await onCommit(normalized);
-    if (ok !== false) { setFlash(true); window.setTimeout(() => setFlash(false), 900); }
+    if (ok !== false) { setFlash(true); clearTimeout(flashTimer.current); flashTimer.current = setTimeout(() => setFlash(false), 900); }
+    else { setDraft(saved); setError("Price not saved. Try again."); }
   }
-  return <label className={`rl-money is-${size} ${flash ? "is-saved" : ""}`}>
+  return <span className="rl-price-field"><label className={`rl-money is-${size} ${flash ? "is-saved" : ""} ${error ? "is-invalid" : ""}`}>
     <span aria-hidden="true">{currency === "USD" ? "$" : currency}</span>
     <input
       inputMode="decimal"
       aria-label="Price"
+      aria-invalid={Boolean(error)}
+      aria-describedby={error ? errorId : undefined}
       placeholder={live === null ? "Price" : live.toFixed(2)}
       value={draft}
       disabled={disabled}
       autoFocus={autoFocus}
-      onChange={(event) => setDraft(event.target.value.replace(/[^0-9.]/g, ""))}
+      onChange={(event) => { setDraft(event.target.value); setError(""); }}
       onBlur={() => void commit()}
       onKeyDown={(event) => {
         if (event.key === "Enter") event.currentTarget.blur();
-        if (event.key === "Escape") { setDraft(saved); event.currentTarget.blur(); }
+        if (event.key === "Escape") { cancelled.current = true; setDraft(saved); setError(""); event.currentTarget.blur(); }
       }}
     />
     {flash && <Check size={14} className="rl-money-ok" aria-label="Saved" />}
-  </label>;
+  </label>{error && <small id={errorId} className="rl-field-error" role="alert">{error}</small>}</span>;
 }
 
 function TimingChoice({ copy, locked, onChange, after }: {
   copy: QueuedCopy; locked: boolean; after: string; onChange: (body: QueueAction) => Promise<boolean>;
 }) {
   const kind = timingOf(copy).kind;
+  const defaultHold = useContext(DefaultHold);
   const [waitSeconds, setWaitSeconds] = useState(copy.releaseDelaySeconds ?? 3600);
   useEffect(() => { if (copy.releaseDelaySeconds !== null) setWaitSeconds(copy.releaseDelaySeconds); }, [copy.releaseDelaySeconds]);
   return <div className="rl-timing">
@@ -519,7 +528,7 @@ function TimingChoice({ copy, locked, onChange, after }: {
       value={kind}
       disabled={locked}
       options={[
-        { value: "now", label: "Right away" },
+        { value: "now", label: "Default hold" },
         { value: "wait", label: "After a wait" },
         { value: "ask", label: "When I say so" },
       ]}
@@ -539,10 +548,10 @@ function TimingChoice({ copy, locked, onChange, after }: {
       <span>after {after} sells</span>
     </div>}
     <p className="rl-help">{kind === "now"
-      ? `Goes up about a minute after ${after} sells.`
+      ? `Uses the ${durationLabel(defaultHold)} listing hold after ${after} sells, then restocks on a watcher check.`
       : kind === "wait"
         ? "The listing shows sold out while it waits."
-        : "Next pings you, then waits for you to tap Put it up here or in the Discord alert."}</p>
+        : "Waits for your approval here. Connect Discord in Settings for an alert."}</p>
   </div>;
 }
 
@@ -576,7 +585,7 @@ function CopyIdentityFields({ copy, locked, own, isVariation, onAction }: {
         <p className="rl-help">Saved in Next only. It does not edit the eBay SKU or an order that already sold.</p></div>
     </div>
     <div className="rl-row is-top"><span>Condition note</span>
-      <div><input className="rl-input" value={note} maxLength={1000} disabled={locked} aria-label={`Condition note for ${copy.internalReference}`}
+      <div><textarea className="rl-input is-note" value={note} maxLength={1000} disabled={locked} aria-label={`Condition note for ${copy.internalReference}`}
         placeholder={own ? "What's different about this copy?" : "Blank keeps the listing's note"}
         onChange={(event) => setNote(event.target.value)}
         onBlur={() => {
@@ -584,7 +593,7 @@ function CopyIdentityFields({ copy, locked, own, isVariation, onAction }: {
           if (own && !value) { setNote(copy.conditionDescription); return; }
           if (value !== copy.conditionDescription) void onAction({ action: "details", conditionDescription: value }).then((ok) => { if (!ok) setNote(copy.conditionDescription); });
         }}
-        onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} />
+        onKeyDown={(event) => { if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) event.currentTarget.blur(); }} />
         <p className="rl-help">{isVariation
           ? "Kept in Next only. Variation restocks leave the shared eBay condition note alone."
           : own
@@ -718,17 +727,17 @@ function RunEditor({ copies, start, live, livePhoto, currency, isVariation, lock
   </div>;
 }
 
-function AddChooser({ isVariation, onDifferent, onSame, onClose }: {
-  isVariation: boolean; onDifferent: () => void; onSame: () => void; onClose: () => void;
+function AddChooser({ isVariation, busy, onDifferent, onSame, onClose }: {
+  isVariation: boolean; busy: boolean; onDifferent: () => void; onSame: () => void; onClose: () => void;
 }) {
   return <div className="rl-sheet">
     <div className="rl-sheet-head"><h3>What sells after this?</h3><button type="button" className="rl-icon is-small" onClick={onClose} aria-label="Close"><X size={16} /></button></div>
     <div className="rl-choose">
-      {!isVariation && <button type="button" className="rl-choice" onClick={onDifferent}>
+      {!isVariation && <button type="button" className="rl-choice" disabled={busy} onClick={onDifferent}>
         <span className="rl-art is-different"><i /><i /><i /></span>
         <span><strong>A different copy</strong><small>Its own photos, condition and price. Buyers see exactly this one.</small></span>
       </button>}
-      <button type="button" className="rl-choice" onClick={onSame}>
+      <button type="button" className="rl-choice" disabled={busy} onClick={onSame}>
         <span className="rl-art is-same"><i /><i /><i /></span>
         <span><strong>Another of the same</strong><small>Uses the listing&apos;s photos. Add more with + once it&apos;s on the line.</small></span>
       </button>
@@ -747,6 +756,7 @@ function NewCopyForm({ index, live, currency, onCancel, onSave }: {
   const [note, setNote] = useState("");
   const [saving, setSaving] = useState(false);
   const [over, setOver] = useState(false);
+  const [fileError, setFileError] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
   useEffect(() => {
     const urls = files.map((file) => URL.createObjectURL(file));
@@ -754,27 +764,37 @@ function NewCopyForm({ index, live, currency, onCancel, onSave }: {
     return () => urls.forEach((url) => URL.revokeObjectURL(url));
   }, [files]);
   function take(list: FileList | null) {
-    const images = Array.from(list ?? []).filter((file) => file.type.startsWith("image/") || /\.(heic|heif)$/i.test(file.name));
-    if (images.length) setFiles((current) => [...current, ...images].slice(0, 24));
+    const incoming = Array.from(list ?? []);
+    const allowed = new Set(["image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"]);
+    const invalid = incoming.find((file) => !allowed.has(file.type) || file.size <= 0 || file.size > 20 * 1024 * 1024);
+    if (invalid) { setFileError(`${invalid.name}: use a JPEG, PNG, WebP or HEIC photo up to 20 MB.`); return; }
+    const images = incoming.filter((file) => !files.some((existing) => existing.name === file.name && existing.size === file.size && existing.lastModified === file.lastModified));
+    if (files.length + images.length > 24) { setFileError("A copy can have up to 24 photos. Remove one before adding more."); return; }
+    setFileError("");
+    if (images.length) setFiles((current) => [...current, ...images]);
   }
-  const ready = files.length > 0 && reference.trim().length > 0 && note.trim().length > 0;
+  const validPrice = validPriceInput(price);
+  const ready = files.length > 0 && reference.trim().length > 0 && note.trim().length > 0 && validPrice;
   return <div className="rl-sheet rl-editor">
-    <div
+    <div className="rl-upload">
+    <button type="button" disabled={saving}
       className={`rl-drop ${over ? "is-over" : ""} ${files.length ? "has-files" : ""}`}
       onDragOver={(event: ReactDragEvent) => { event.preventDefault(); setOver(true); }}
       onDragLeave={() => setOver(false)}
       onDrop={(event: ReactDragEvent) => { event.preventDefault(); setOver(false); take(event.dataTransfer.files); }}
       onClick={() => fileInput.current?.click()}
-      role="button"
-      tabIndex={0}
-      onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") fileInput.current?.click(); }}
+      aria-label={files.length ? `Add more photos, ${files.length} selected` : "Add photos of this copy"}
     >
       {previews.length
         ? <div className="rl-drop-grid" data-count={Math.min(files.length, 4)}>{previews.slice(0, 4).map((url) => <img key={url} src={url} alt="" />)}{files.length > 4 && <span>+{files.length - 4}</span>}</div>
         : <span className="rl-drop-empty"><ImagePlus size={26} strokeWidth={1.6} aria-hidden="true" /><strong>Add photos</strong><small>Drop them here or click</small></span>}
-      <input ref={fileInput} type="file" multiple accept="image/jpeg,image/png,image/webp,image/heic,image/heif" hidden onChange={(event) => take(event.target.files)} />
+    </button>
+      <input ref={fileInput} type="file" multiple accept="image/jpeg,image/png,image/webp,image/heic,image/heif" hidden onChange={(event) => { take(event.target.files); event.target.value = ""; }} />
+      <p className="rl-help">{files.length ? `${files.length} of 24 photos selected` : "1–24 photos · Up to 20 MB each · At least 500 px on the longest side"}</p>
+      {files.length > 0 && <ul className="rl-file-list">{files.map((file, position) => <li key={`${file.name}-${position}`}><span title={file.name}>{position + 1}. {file.name}</span><button type="button" disabled={saving} aria-label={`Remove photo ${position + 1}: ${file.name}`} onClick={() => { setFiles((current) => current.filter((_, index) => index !== position)); setFileError(""); }}><X size={15} /></button></li>)}</ul>}
+      {fileError && <p className="rl-field-error" role="alert">{fileError}</p>}
     </div>
-    <div className="rl-fields">
+    <fieldset className="rl-fields" disabled={saving} aria-label="New copy details">
       <div className="rl-sheet-head"><h3>A different copy<small>Goes in as #{index}</small></h3><button type="button" className="rl-icon is-small" onClick={onCancel} aria-label="Back"><X size={16} /></button></div>
       <div className="rl-row"><span>Condition</span>
         <Chips<CopyGrade> value={grade} onChange={(value) => setGrade(value === grade ? null : value)}
@@ -782,10 +802,10 @@ function NewCopyForm({ index, live, currency, onCancel, onSave }: {
       </div>
       <div className="rl-row"><span>Price</span>
         <div className="rl-price-line">
-          <label className="rl-money is-lg"><span aria-hidden="true">$</span>
-            <input inputMode="decimal" aria-label="Price" placeholder={live === null ? "Price" : live.toFixed(2)} value={price} onChange={(event) => setPrice(event.target.value.replace(/[^0-9.]/g, ""))} />
+          <label className={`rl-money is-lg ${!validPrice ? "is-invalid" : ""}`}><span aria-hidden="true">{currency === "USD" ? "$" : currency}</span>
+            <input inputMode="decimal" aria-label="Price" aria-invalid={!validPrice} placeholder={live === null ? "Price" : live.toFixed(2)} value={price} onChange={(event) => setPrice(event.target.value)} />
           </label>
-          <small>{price ? "" : `Empty keeps the eBay price${live === null ? "" : ` (${money(live, currency)})`}.`}</small>
+          <small className={!validPrice ? "rl-field-error" : ""}>{!validPrice ? "Use 0.01–999,999.99 with up to two decimal places." : price ? "" : `Empty keeps the eBay price${live === null ? "" : ` (${money(live, currency)})`}.`}</small>
         </div>
       </div>
       <div className="rl-row is-top"><span>Your SKU / ref</span>
@@ -793,18 +813,17 @@ function NewCopyForm({ index, live, currency, onCancel, onSave }: {
           <p className="rl-help">For your records in Next. It does not change the eBay SKU or a completed order.</p></div>
       </div>
       <div className="rl-row is-top"><span>Condition note</span>
-        <div><input className="rl-input" value={note} maxLength={1000} aria-label="Condition note" placeholder="e.g. No manual, light disc scratches, tested" onChange={(event) => setNote(event.target.value)} />
+        <div><textarea className="rl-input is-note" value={note} maxLength={1000} aria-label="Condition note" placeholder="e.g. No manual, light disc scratches, tested" onChange={(event) => setNote(event.target.value)} />
           <p className="rl-help">Shown on the eBay listing when this copy goes live. It cannot change a sale that already happened.</p></div>
       </div>
       <div className="rl-sheet-foot">
         <span className="rl-help">{!files.length ? "Add photos of this exact copy." : !note.trim() ? "Describe this copy's condition." : "Ready to add."}</span>
         <button type="button" className="rl-primary" disabled={!ready || saving} onClick={async () => {
           setSaving(true);
-          const ok = await onSave({ reference: reference.trim(), files, grade, price, note: note.trim() });
-          setSaving(false);
-          if (!ok) return;
+          try { await onSave({ reference: reference.trim(), files, grade, price: price.trim() ? Number(price).toFixed(2) : "", note: note.trim() }); }
+          finally { setSaving(false); }
         }}>{saving ? <LoaderCircle size={15} className="spin" /> : <Plus size={15} />} Add to the line</button>
       </div>
-    </div>
+    </fieldset>
   </div>;
 }

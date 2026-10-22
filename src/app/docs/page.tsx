@@ -78,7 +78,7 @@ export default function DocsPage() {
             <div><code>EBAY_REDIRECT_RU_NAME</code><span>The RuName eBay gives you for sign-in.</span></div>
           </div>
           <p>In the eBay developer portal, set that RuName&apos;s accepted URL to <code>https://&lt;your-host&gt;/api/ebay/auth/callback</code>. eBay needs a stable https address here, so this is the one fiddly part of setup.</p>
-          <p>Start Next (step 3), open <strong>Settings</strong> and choose <strong>Connect eBay</strong>. Once Next can read your listings, the same button becomes <strong>Allow listing updates</strong>. You need that grant before Next can restock for real.</p>
+          <p>Start Next (step 3), open <strong>Settings</strong> and choose <strong>Connect eBay</strong>. After the account check succeeds, <strong>Review permissions</strong> lets you reconnect with listing update permission. You need that grant before Next can restock for real.</p>
         </section>
 
         <section className="docs-section" id="listing">
@@ -88,8 +88,8 @@ export default function DocsPage() {
           <pre><code>npm run build{"\n"}npm run start:local</code></pre>
           <p>Leave that Terminal window open and go to <a href="http://127.0.0.1:3000/tool">127.0.0.1:3000/tool <ExternalLink size={13} aria-hidden="true" /></a>.</p>
           <ol>
-            <li>Choose <strong>Add a listing</strong> and paste the eBay item number.</li>
-            <li>Choose <strong>Sync eBay</strong>. If the listing has variations, pick the one you&apos;re restocking.</li>
+            <li>Choose <strong>Add a listing</strong> and paste the eBay item number or listing URL.</li>
+            <li>Choose <strong>Find listing</strong>. If the listing has variations, pick the one you&apos;re restocking.</li>
             <li>Choose <strong>Line up copies</strong>.</li>
           </ol>
           <div className="docs-inline-note">Use an active fixed-price, Good &apos;Til Cancelled listing with Out-of-Stock Control turned on in your eBay selling preferences. That keeps the listing alive at zero, so the next copy goes up on the same item number with its sold count intact.</div>
@@ -101,7 +101,7 @@ export default function DocsPage() {
           <p>The release line shows the copy on eBay now, then everything waiting behind it. Press <strong>+</strong> at the end of the line to add more.</p>
           <div className="docs-field-list is-plain">
             <div><strong>A different copy</strong><span>Its own photos, condition, price and note. Use it when each copy is unique, like a used game with its own wear. Buyers see exactly this one.</span></div>
-            <div><strong>Another of the same</strong><span>Reuses the listing&apos;s current photos. Use it for identical stock and add as many as you have in one go.</span></div>
+            <div><strong>Another of the same</strong><span>Reuses the listing&apos;s current photos. Use the + control on its stack to add more, up to 25 queued copies per listing.</span></div>
           </div>
           <p>Drag copies to change the order. For a variation, Next restocks that option&apos;s quantity and price; its eBay photos stay as they are.</p>
           <p>Give each queued copy your own SKU or reference in the dashboard. That label stays in Next and never changes the eBay SKU or an order that already sold. A single-item copy&apos;s condition note goes to eBay when its handoff runs; an identical copy can leave it blank to keep the current note. Variation notes stay in Next.</p>
@@ -112,7 +112,7 @@ export default function DocsPage() {
           <h2>Set the pace</h2>
           <p>Click any copy on the line to set its price and when it goes up.</p>
           <div className="docs-field-list is-plain">
-            <div><strong>Right away</strong><span>Goes up about a minute after the previous copy sells.</span></div>
+            <div><strong>Default hold</strong><span>Uses the listing&apos;s configured hold after the previous copy sells, then restocks on a watcher check. The app default is one minute.</span></div>
             <div><strong>After a wait</strong><span>Holds for the time you pick, from minutes to a week.</span></div>
             <div><strong>When I say so</strong><span>Waits for your OK. Approve it in Next or from the Discord alert.</span></div>
             <div><strong>Change per copy</strong><span>On a stack of the same, raises each copy&apos;s price by a set amount over the one before.</span></div>

@@ -132,10 +132,12 @@ export interface ActivityEvent {
 
 export interface SystemStatus {
   ebayConfigured: boolean;
+  ebayOAuthConfigured?: boolean;
   ebayCredentialSource: "nextinstock" | "sellermaid" | "environment" | "missing";
   writeMode: EbayWriteMode;
   storageDriver: "local";
   storagePath: string;
+  dataPath?: string;
   persistentStorage: boolean;
   pollSeconds: number;
   restockDelaySeconds: number;

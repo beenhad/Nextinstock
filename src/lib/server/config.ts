@@ -163,10 +163,12 @@ export function systemStatus(): SystemStatus {
 
   return {
     ebayConfigured,
+    ebayOAuthConfigured: Boolean(credentials.appId && credentials.certId && credentials.ruName),
     ebayCredentialSource: credentials.source,
     writeMode,
     storageDriver: "local",
     storagePath: imageDirectory(),
+    dataPath: dataDirectory(),
     persistentStorage,
     pollSeconds: pollSeconds(),
     restockDelaySeconds: restockDelaySeconds(),

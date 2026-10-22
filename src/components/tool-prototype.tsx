@@ -34,6 +34,7 @@ import type {
   WorkerResult,
 } from "@/lib/types";
 import { mutationFetch } from "@/lib/mutation-fetch";
+import { durationLabel, ebayItemId } from "@/lib/tool-state";
 import { BrandMark } from "./brand-mark";
 import { ToolSupport } from "./tool-support";
 import { ListingsHome } from "./listings-home";
@@ -44,12 +45,14 @@ type ToolView = "tasks" | "activity" | "settings" | "support";
 
 /** Animate a state change with the View Transitions API when the browser has it. */
 function withTransition(update: () => void, scope: "page" | "data" = "page") {
-  const doc = typeof document === "undefined" ? null : document as Document & { startViewTransition?: (callback: () => void) => { finished: Promise<void> } };
+  const doc = typeof document === "undefined" ? null : document as Document & { startViewTransition?: (callback: () => void) => { ready: Promise<void>; finished: Promise<void> } };
   if (doc?.startViewTransition && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
     // Data updates only slide the nodes; the page itself must not fade.
     if (scope === "data") document.documentElement.dataset.vt = "data";
     const transition = doc.startViewTransition(() => flushSync(update));
-    transition.finished.finally(() => { delete document.documentElement.dataset.vt; });
+    // Starting another navigation can skip the animation while its state update still succeeds.
+    void transition.ready.catch(() => undefined);
+    void transition.finished.catch(() => undefined).finally(() => { delete document.documentElement.dataset.vt; });
   } else update();
 }
 
@@ -105,7 +108,7 @@ function applyQueueAction(task: RestockTask, copyId: string, body: QueueAction):
 
 function EbayBadge() {
   return (
-    <span className="tool-ebay-badge" aria-label="eBay connected account">
+    <span className="tool-ebay-badge" aria-label="eBay">
       <span>e</span><span>b</span><span>a</span><span>y</span>
     </span>
   );
@@ -155,12 +158,44 @@ export function ToolPrototype() {
   const [events, setEvents] = useState<ActivityEvent[]>([]);
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [profile, setProfile] = useState<EbayProfile | null>(null);
+  const [profileError, setProfileError] = useState("");
+  const [profileLoading, setProfileLoading] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
   const [toast, setToast] = useState("");
   const [error, setError] = useState("");
+  const [syncError, setSyncError] = useState("");
+  const [saving, setSaving] = useState(0);
+  const loadSequence = useRef(0);
+  const mutationVersion = useRef(0);
+  const pendingWrites = useRef(0);
+  const taskRequests = useRef(new Map<string, Promise<unknown>>());
+
+  // Preserve user intent when two edits arrive quickly; polling never overwrites an in-flight save.
+  async function taskMutation(taskId: string, url: string, init: RequestInit) {
+    pendingWrites.current += 1;
+    mutationVersion.current += 1;
+    setSaving(pendingWrites.current);
+    const previous = taskRequests.current.get(taskId) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(async () => {
+      const response = await mutationFetch(url, init);
+      const payload = await response.json() as { task?: RestockTask; error?: string };
+      if (!response.ok || !payload.task) throw new Error(payload.error || "Could not save the change. Try again.");
+      return payload.task;
+    });
+    taskRequests.current.set(taskId, next);
+    try { return await next; }
+    finally {
+      pendingWrites.current -= 1;
+      mutationVersion.current += 1;
+      setSaving(pendingWrites.current);
+      if (taskRequests.current.get(taskId) === next) taskRequests.current.delete(taskId);
+    }
+  }
 
   const reload = useCallback(async () => {
+    const sequence = ++loadSequence.current;
+    const version = mutationVersion.current;
     const [tasksResponse, eventsResponse, statusResponse] = await Promise.all([
       fetch("/api/tasks", { cache: "no-store" }),
       fetch("/api/activity", { cache: "no-store" }),
@@ -172,10 +207,15 @@ export function ToolPrototype() {
       statusResponse.json() as Promise<{ status?: SystemStatus; error?: string }>,
     ]);
     if (!tasksResponse.ok) throw new Error(tasksPayload.error || "Could not load tasks");
+    if (!eventsResponse.ok) throw new Error(eventsPayload.error || "Could not load activity");
+    if (!statusResponse.ok || !statusPayload.status) throw new Error(statusPayload.error || "Could not load service status");
+    if (sequence !== loadSequence.current) return;
+    setSyncError("");
     const fresh = tasksPayload.tasks ?? [];
     const current = tasksRef.current;
+    const editing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName ?? "");
     // Never clobber an add that is still on its way to the server.
-    if (!current.some((task) => task.queuedCopies.some((copy) => copy.id.startsWith("pending-")))
+    if (!editing && !pendingWrites.current && version === mutationVersion.current
         && JSON.stringify(fresh) !== JSON.stringify(current)) {
       if (current.length) withTransition(() => setTasks(fresh), "data"); else setTasks(fresh);
     }
@@ -188,17 +228,33 @@ export function ToolPrototype() {
       .catch((caught) => setError(caught instanceof Error ? caught.message : "Could not load Nextinstock"))
       .finally(() => setLoading(false));
     // The Discord "Approve" link opens the listing so the seller can confirm with one tap.
-    const approveId = new URLSearchParams(window.location.search).get("approve");
+    const params = new URLSearchParams(window.location.search);
+    const approveId = params.get("approve");
     if (approveId) setOpenTaskId(approveId);
+    const ebayResult = params.get("ebay");
+    if (ebayResult) {
+      setView("settings");
+      if (ebayResult === "connected") showToast("eBay authorization saved. Verifying the connection…");
+      else setError(ebayResult === "setup-required" ? "eBay setup is incomplete. Follow the setup guide, then reconnect." : ebayResult === "oauth-invalid" ? "eBay authorization expired or was cancelled. Connect again below." : "eBay authorization failed. Check your setup and reconnect below.");
+      params.delete("ebay");
+      window.history.replaceState(null, "", `${window.location.pathname}${params.size ? `?${params}` : ""}`);
+    }
   }, [reload]);
+
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => {
+      const heading = document.querySelector<HTMLElement>(".tool-workspace h1");
+      if (heading) { heading.tabIndex = -1; heading.focus({ preventScroll: true }); }
+      window.scrollTo({ top: 0 });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [view, openTaskId, builderStep]);
 
   // Keep the screen current while it's open: a sale or restock shows up within a few seconds.
   useEffect(() => {
     const timer = window.setInterval(() => {
       if (document.hidden) return;
-      const focused = document.activeElement?.tagName;
-      if (focused === "INPUT" || focused === "TEXTAREA") return;
-      void reload().catch(() => undefined);
+      void reload().catch(() => setSyncError("Updates are unavailable. The information below may be out of date."));
     }, 4000);
     return () => window.clearInterval(timer);
   }, [reload]);
@@ -206,16 +262,22 @@ export function ToolPrototype() {
   useEffect(() => {
     if (!status?.ebayConfigured) {
       setProfile(null);
+      setProfileError("");
+      setProfileLoading(false);
       return;
     }
     let cancelled = false;
+    setProfileLoading(true);
+    setProfileError("");
     fetch("/api/ebay/profile", { cache: "no-store" })
       .then(async (response) => {
-        if (!response.ok) throw new Error("Could not load eBay profile");
-        return response.json() as Promise<{ profile: EbayProfile }>;
+        const payload = await response.json() as { profile: EbayProfile; error?: string };
+        if (!response.ok) throw new Error(payload.error || "Could not verify the eBay connection. Reconnect in Settings.");
+        return payload;
       })
       .then((payload) => { if (!cancelled) setProfile(payload.profile); })
-      .catch(() => { if (!cancelled) setProfile(null); });
+      .catch((caught) => { if (!cancelled) { setProfile(null); setProfileError(caught instanceof Error ? caught.message : "Could not verify the eBay connection."); } })
+      .finally(() => { if (!cancelled) setProfileLoading(false); });
     return () => { cancelled = true; };
   }, [status?.ebayConfigured, status?.ebayCredentialSource]);
 
@@ -223,6 +285,7 @@ export function ToolPrototype() {
   const tasksRef = useRef(tasks);
   tasksRef.current = tasks;
   const queueSequence = useRef(new Map<string, number>());
+  useEffect(() => () => window.clearTimeout(toastTimer.current), []);
 
   function showToast(message: string) {
     window.clearTimeout(toastTimer.current);
@@ -266,13 +329,11 @@ export function ToolPrototype() {
     setError("");
     try {
       const url = `/api/tasks/${taskId}/copies/${copyId}`;
-      const response = body.action === "remove"
-        ? await mutationFetch(url, { method: "DELETE" })
-        : await mutationFetch(url, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-      const payload = await response.json() as { task?: RestockTask; error?: string };
-      if (!response.ok || !payload.task) throw new Error(payload.error || "Could not update the queue");
+      const updated = await taskMutation(taskId, url, body.action === "remove"
+        ? { method: "DELETE" }
+        : { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       if (queueSequence.current.get(taskId) === sequence) {
-        setTasks((list) => list.map((task) => task.id === taskId ? payload.task! : task));
+        setTasks((list) => list.map((task) => task.id === taskId ? updated : task));
       }
       if (body.action === "remove") showToast("Copy removed from the queue");
       return true;
@@ -293,11 +354,9 @@ export function ToolPrototype() {
     if (patch.order && !patch.fromDrag) withTransition(commit, "data"); else commit();
     setError("");
     try {
-      const response = await mutationFetch(`/api/tasks/${taskId}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...patch, fromDrag: undefined }) });
-      const payload = await response.json() as { task?: RestockTask; error?: string };
-      if (!response.ok || !payload.task) throw new Error(payload.error || "Could not save the change");
+      const updated = await taskMutation(taskId, `/api/tasks/${taskId}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...patch, fromDrag: undefined }) });
       if (queueSequence.current.get(taskId) === sequence) {
-        setTasks((list) => list.map((task) => task.id === taskId ? payload.task! : task));
+        setTasks((list) => list.map((task) => task.id === taskId ? updated : task));
       }
       if (patch.prices) showToast(`Repriced ${patch.prices.length} queued ${patch.prices.length === 1 ? "copy" : "copies"}`);
       return true;
@@ -334,19 +393,8 @@ export function ToolPrototype() {
       form.set("prices", JSON.stringify(copies.prices.map((price) => price === null ? null : price.toFixed(2))));
       if (copies.releaseDelaySeconds !== undefined && copies.releaseDelaySeconds !== null) form.set("releaseDelaySeconds", String(copies.releaseDelaySeconds));
       if (copies.needsApproval) form.set("needsApproval", "true");
-      const response = await mutationFetch(`/api/tasks/${taskId}/copies`, { method: "POST", body: form });
-      const payload = await response.json() as { task?: RestockTask; error?: string };
-      if (!response.ok || !payload.task) throw new Error(payload.error || "Could not add copies");
-      let task = payload.task;
-      if (at < current.queuedCopies.length) {
-        const known = new Set(current.queuedCopies.map((copy) => copy.id));
-        const added = task.queuedCopies.filter((copy) => !known.has(copy.id)).map((copy) => copy.id);
-        const rest = task.queuedCopies.map((copy) => copy.id).filter((id) => !added.includes(id));
-        const order = [...rest.slice(0, at), ...added, ...rest.slice(at)];
-        const reordered = await mutationFetch(`/api/tasks/${taskId}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ order }) });
-        const reorderPayload = await reordered.json() as { task?: RestockTask };
-        if (reordered.ok && reorderPayload.task) task = reorderPayload.task;
-      }
+      if (copies.afterCopyId) form.set("afterCopyId", copies.afterCopyId);
+      const task = await taskMutation(taskId, `/api/tasks/${taskId}/copies`, { method: "POST", body: form });
       if (queueSequence.current.get(taskId) === sequence) setTasks((list) => list.map((entry) => entry.id === taskId ? task : entry));
       return task;
     } catch (caught) {
@@ -364,13 +412,13 @@ export function ToolPrototype() {
       form.set("conditionDescription", copy.note);
       form.set("targetPrice", copy.price.trim());
       if (copy.grade) form.set("grade", copy.grade);
+      if (copy.releaseDelaySeconds !== undefined && copy.releaseDelaySeconds !== null) form.set("releaseDelaySeconds", String(copy.releaseDelaySeconds));
+      if (copy.needsApproval) form.set("needsApproval", "true");
       copy.files.forEach((file) => form.append("photos", file));
-      const response = await mutationFetch(`/api/tasks/${taskId}/copies`, { method: "POST", body: form });
-      const payload = await response.json() as { task?: RestockTask; error?: string };
-      if (!response.ok || !payload.task) throw new Error(payload.error || "Could not add the copy");
-      flushSync(() => setTasks((list) => list.map((task) => task.id === taskId ? payload.task! : task)));
+      const updated = await taskMutation(taskId, `/api/tasks/${taskId}/copies`, { method: "POST", body: form });
+      flushSync(() => setTasks((list) => list.map((task) => task.id === taskId ? updated : task)));
       showToast("Added to the line");
-      return payload.task;
+      return updated;
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not add the copy");
       return null;
@@ -386,7 +434,7 @@ export function ToolPrototype() {
       const payload = await response.json() as { error?: string };
       if (!response.ok) throw new Error(payload.error || "Could not approve");
       await reload();
-      showToast("Approved. The worker will check this copy next.");
+      showToast(status?.worker?.healthy ? "Approval saved. The watcher will check this copy next." : "Approval saved. Start the watcher to continue.");
       if (window.location.search.includes("approve=")) window.history.replaceState(null, "", "/tool");
       return true;
     } catch (caught) {
@@ -403,11 +451,9 @@ export function ToolPrototype() {
     setError("");
     try {
       const action = current.status === "paused" ? "resume" : "pause";
-      const response = await mutationFetch(`/api/tasks/${taskId}/${action}`, { method: "POST" });
-      const payload = await response.json() as { task?: RestockTask; error?: string };
-      if (!response.ok || !payload.task) throw new Error(payload.error || "Could not change monitoring");
-      setTasks((list) => list.map((task) => task.id === taskId ? payload.task! : task));
-      showToast(action === "pause" ? "Monitoring paused for this listing" : "Monitoring resumed for this listing");
+      const updated = await taskMutation(taskId, `/api/tasks/${taskId}/${action}`, { method: "POST" });
+      setTasks((list) => list.map((task) => task.id === taskId ? updated : task));
+      showToast(action === "pause" ? "Listing paused. Queued copies are saved." : status?.worker?.healthy ? "Listing resumed. Watching for a sale." : "Listing resumed. Start the watcher to monitor it.");
       return true;
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not change monitoring");
@@ -436,6 +482,7 @@ export function ToolPrototype() {
   }
 
   async function taskCreated(task: RestockTask) {
+    setTasks((list) => list.some((entry) => entry.id === task.id) ? list.map((entry) => entry.id === task.id ? task : entry) : [task, ...list]);
     await reload().catch(() => undefined);
     withTransition(() => {
       setBuilderStep(0);
@@ -452,25 +499,25 @@ export function ToolPrototype() {
       <aside className="tool-sidebar">
         <Link href="/" className="tool-brand-link"><BrandMark /></Link>
         <nav aria-label="Tool navigation">
-          <button className={view === "tasks" ? "active" : ""} type="button" onClick={() => openView("tasks")}>
+          <button className={view === "tasks" ? "active" : ""} title="Listings" aria-current={view === "tasks" ? "page" : undefined} type="button" onClick={() => openView("tasks")}>
             <LayoutList size={17} /> Listings
           </button>
-          <button className={view === "activity" ? "active" : ""} type="button" onClick={() => openView("activity")}>
+          <button className={view === "activity" ? "active" : ""} title="Activity" aria-current={view === "activity" ? "page" : undefined} type="button" onClick={() => openView("activity")}>
             <Activity size={17} /> Activity
           </button>
-          <button className={view === "settings" ? "active" : ""} type="button" onClick={() => openView("settings")}>
+          <button className={view === "settings" ? "active" : ""} title="Settings" aria-current={view === "settings" ? "page" : undefined} type="button" onClick={() => openView("settings")}>
             <Settings size={17} /> Settings
           </button>
-          <button className={view === "support" ? "active" : ""} type="button" onClick={() => openView("support")}>
-            <BookOpen size={17} /> Support & docs
+          <button className={view === "support" ? "active" : ""} title="Support & docs" aria-label="Support & docs" aria-current={view === "support" ? "page" : undefined} type="button" onClick={() => openView("support")}>
+            <BookOpen size={17} /><span className="tool-nav-full">Support &amp; docs</span><span className="tool-nav-short" aria-hidden="true">Help</span>
           </button>
         </nav>
         <div className="tool-account-card">
           <EbayAvatar profile={profile} />
           <span>
-            <strong>{profile?.userId ?? (status?.ebayConfigured ? "eBay account" : "Not connected")}</strong>
+            <strong>{profile?.userId ?? (profileLoading ? "Checking account…" : status?.ebayConfigured ? "Check connection" : "Connect your eBay")}</strong>
             <small>
-              {status?.ebayConfigured ? <><Check size={11} /> eBay connected</> : "Connect in Settings"}
+              {profile ? <><Check size={11} /> Connection verified</> : "Open Settings to get ready"}
             </small>
           </span>
         </div>
@@ -480,23 +527,27 @@ export function ToolPrototype() {
         <header className="tool-topbar">
           <div className="tool-mobile-brand"><BrandMark /></div>
           <div className="tool-top-actions">
-            {status?.worker && <span className={`tool-sync-status ${status.worker.healthy ? "" : "is-dry-run"}`}>
-              <span /> {status.worker.running ? status.worker.healthy ? "Watching" : "Watcher needs attention" : "Watcher stopped"}
-            </span>}
-            <span className={`tool-sync-status ${!status?.liveWritesAuthorized ? "is-dry-run" : ""}`}>
-              <span /> {status?.liveWritesAuthorized ? "Live" : status?.writeMode === "live" ? "Live mode not ready" : "Test mode"}
+            <span className={`tool-save-state ${saving ? "is-saving" : ""}`} role="status">{saving ? <><LoaderCircle size={13} className="spin" /> Saving…</> : error || syncError ? <><AlertTriangle size={13} /> Needs attention</> : loading ? "Loading…" : <><Check size={13} /> Saved locally</>}</span>
+            {status?.worker && <button type="button" className={`tool-sync-status tool-worker-status ${status.worker.healthy ? "" : "is-off"}`} onClick={() => openView("settings")}>
+              <span aria-hidden="true" /> {status.worker.running ? status.worker.healthy ? "Watcher running" : "Watcher needs attention" : "Watcher offline"}
+            </button>}
+            <span className={`tool-sync-status tool-mode-status ${!status?.liveWritesAuthorized ? "is-dry-run" : ""}`}>
+              <span aria-hidden="true" /> {loading ? "Loading…" : status?.liveWritesAuthorized ? "Live mode" : status?.writeMode === "live" ? "Live writes blocked" : "Test mode"}
             </span>
             <button className="tool-avatar" type="button" aria-label={`Open settings${profile ? ` for ${profile.userId}` : ""}`} onClick={() => openView("settings")}><EbayAvatar profile={profile} /></button>
           </div>
         </header>
 
         <main className="tool-workspace">
-          {error && <div className="tool-error-banner"><AlertTriangle size={17} /> {error}</div>}
+          {(error || syncError) && <div className="tool-error-banner" role="alert"><AlertTriangle size={18} aria-hidden="true" /><span>{error || syncError}</span><button type="button" className="rl-quiet" onClick={() => void reload().then(() => setError("")).catch((caught) => setError(caught instanceof Error ? caught.message : "Could not refresh. Try again."))}>Refresh</button></div>}
+          {!loading && status && view !== "settings" && <ReadinessNotice status={status} connectionError={profileError} onSettings={() => openView("settings")} />}
+          {!loading && openTaskId && !openTaskData && view === "tasks" && !builderStep && <div className="tool-error-banner" role="alert"><AlertTriangle size={18} aria-hidden="true" /><span>This listing isn&apos;t in this local queue. Check that you opened the right installation.</span><button type="button" className="rl-quiet" onClick={() => openTask(null)}>Back to listings</button></div>}
           {builderStep > 0 ? (
             <TaskBuilder
               key={prefillItemId || "new"}
               status={status}
               prefillItemId={prefillItemId}
+              onSettings={() => openView("settings")}
               onClose={() => openBuilder(null, 0)}
               onCreated={taskCreated}
             />
@@ -505,6 +556,9 @@ export function ToolPrototype() {
               key={openTaskData.id}
               task={openTaskData}
               busy={busyTaskId === openTaskData.id}
+              saving={saving > 0}
+              status={status}
+              onActivity={() => openView("activity")}
               actions={{
                 onBack: () => openTask(null),
                 onCheck: () => void checkTask(openTaskData.id),
@@ -517,13 +571,13 @@ export function ToolPrototype() {
               }}
             />
           ) : view === "tasks" ? (
-            <ListingsHome tasks={tasks} events={events} loading={loading} onOpen={(task) => openTask(task.id)} onNew={() => openBuilder(null, 1)} />
+            <ListingsHome tasks={tasks} watching={Boolean(status?.worker?.healthy) && !syncError} loading={loading} onOpen={(task) => openTask(task.id)} onNew={() => openBuilder(null, 1)} />
           ) : view === "activity" ? (
-            <ActivityView events={events} />
+            <ActivityView events={events} tasks={tasks} onOpen={(taskId) => withTransition(() => { setView("tasks"); setBuilderStep(0); setOpenTaskId(taskId); setError(""); })} />
           ) : view === "support" ? (
             <ToolSupport status={status} onNewTask={() => openBuilder(null, 1)} onSettings={() => openView("settings")} />
           ) : (
-            <SettingsView status={status} onSaved={reload} />
+            <SettingsView status={status} profile={profile} profileError={profileError} profileLoading={profileLoading} onSaved={reload} />
           )}
         </main>
       </div>
@@ -533,16 +587,30 @@ export function ToolPrototype() {
   );
 }
 
+function ReadinessNotice({ status, connectionError, onSettings }: { status: SystemStatus; connectionError: string; onSettings: () => void }) {
+  const issue = !status.ebayConfigured
+    ? { title: "Connect eBay to get started", detail: "Your release lines stay here. Connect your seller account before looking up or checking listings." }
+    : connectionError ? { title: "Your eBay connection needs attention", detail: "The account check failed. Review the connection in Settings before relying on restocks." }
+    : !status.worker?.running ? { title: "The watcher is offline", detail: "Your queues are saved. Automatic sale checks resume when the local watcher is running." }
+    : !status.worker.healthy ? { title: "The watcher needs attention", detail: "A recent check failed. Open Settings for its latest result." }
+    : status.writeMode === "live" && !status.liveWritesAuthorized ? { title: "Live restocks are blocked", detail: status.liveWritesBlocker ?? "Review the write permissions in Settings." }
+    : null;
+  if (!issue) return null;
+  return <aside className="tool-readiness"><AlertTriangle size={18} aria-hidden="true" /><div><strong>{issue.title}</strong><p>{issue.detail}</p></div><button type="button" className="rl-quiet" onClick={onSettings}>Open Settings <ArrowRight size={14} aria-hidden="true" /></button></aside>;
+}
+
 function TaskBuilder({
   status,
   prefillItemId = "",
   onClose,
   onCreated,
+  onSettings,
 }: {
   status: SystemStatus | null;
   prefillItemId?: string;
   onClose: () => void;
   onCreated: (task: RestockTask) => Promise<void>;
+  onSettings: () => void;
 }) {
   const [itemId, setItemId] = useState(prefillItemId || status?.defaultItemId || "");
   const [listing, setListing] = useState<ListingSnapshot | null>(null);
@@ -552,10 +620,13 @@ function TaskBuilder({
   const [builderError, setBuilderError] = useState("");
 
   const syncListing = useCallback(async () => {
+    const normalized = ebayItemId(itemId);
+    if (!normalized) { setBuilderError("Enter a 9–15 digit eBay item number or paste the listing URL."); return; }
+    setItemId(normalized);
     setLoadingListing(true);
     setBuilderError("");
     try {
-      const response = await fetch(`/api/ebay/listings?itemId=${encodeURIComponent(itemId)}`, { cache: "no-store" });
+      const response = await fetch(`/api/ebay/listings?itemId=${encodeURIComponent(normalized)}`, { cache: "no-store" });
       const payload = (await response.json()) as { listing?: ListingSnapshot; error?: string };
       if (!response.ok || !payload.listing) throw new Error(payload.error || "Couldn't find that listing");
       setListing(payload.listing);
@@ -609,11 +680,13 @@ function TaskBuilder({
         <button className="builder-close" type="button" onClick={onClose} aria-label="Close"><X size={18} /></button>
       </div>
       <div className="builder-card">
-        {builderError && <div className="builder-error"><AlertTriangle size={15} /> {builderError}</div>}
+        {!status?.ebayConfigured && <div className="builder-setup"><strong>Connect your seller account first.</strong><p>Once connected, paste an item number or listing link below.</p><button type="button" className="rl-quiet" onClick={onSettings}>Set up eBay <ArrowRight size={14} /></button></div>}
+        {builderError && <div className="builder-error" role="alert"><AlertTriangle size={15} /> {builderError}</div>}
         <BuilderListing
           itemId={itemId}
           listing={listing}
           loading={loadingListing}
+          disabled={!status?.ebayConfigured || submitting}
           onItemId={(value) => { setItemId(value); setListing(null); setVariationKey(null); }}
           onSync={syncListing}
           variationKey={variationKey}
@@ -621,7 +694,7 @@ function TaskBuilder({
         />
         <div className="builder-actions">
           <button className="builder-secondary" type="button" onClick={onClose}>Cancel</button>
-          <button className="tool-primary-button" type="button" onClick={() => void start()} disabled={loadingListing || submitting || !listing}>
+          <button className="tool-primary-button" type="button" onClick={() => void start()} disabled={loadingListing || submitting || !listing?.supported || Boolean(listing.variations.length && !variationKey)}>
             {submitting ? <LoaderCircle className="spin" size={15} /> : null} Line up copies <ArrowRight size={15} />
           </button>
         </div>
@@ -634,6 +707,7 @@ function BuilderListing({
   itemId,
   listing,
   loading,
+  disabled,
   onItemId,
   onSync,
   variationKey,
@@ -642,6 +716,7 @@ function BuilderListing({
   itemId: string;
   listing: ListingSnapshot | null;
   loading: boolean;
+  disabled: boolean;
   onItemId: (value: string) => void;
   onSync: () => void;
   variationKey: string | null;
@@ -650,14 +725,14 @@ function BuilderListing({
   return (
     <div className="builder-content">
       <h2>Which listing are you restocking?</h2>
-      <p>Paste its eBay item number and sync. If it has variations, pick the one you&apos;re restocking.</p>
-      <div className="builder-search builder-live-search">
+      <p>Paste the item number or listing link. For variations, choose the exact option to watch.</p>
+      <form className="builder-search builder-live-search" onSubmit={(event) => { event.preventDefault(); if (!loading && !disabled) onSync(); }}>
         <Search size={16} />
-        <input value={itemId} onChange={(event) => onItemId(event.target.value.replace(/\D/g, ""))} aria-label="eBay item number" />
-        <button type="button" onClick={onSync} disabled={loading}>
-          {loading ? <LoaderCircle className="spin" size={13} /> : <RefreshCw size={13} />} Sync eBay
+        <input value={itemId} disabled={loading || disabled} onChange={(event) => onItemId(event.target.value)} aria-label="eBay item number or listing URL" placeholder="Item number or ebay.com/itm/…" autoComplete="off" />
+        <button type="submit" disabled={loading || disabled || !itemId.trim()}>
+          {loading ? <LoaderCircle className="spin" size={15} /> : <Search size={15} />} {loading ? "Looking up…" : "Find listing"}
         </button>
-      </div>
+      </form>
       {listing && (
         <div className={`builder-listing-selected ${listing.supported ? "" : "is-unsupported"}`}>
           <span className="builder-radio"><span /></span>
@@ -748,20 +823,24 @@ function VariationPicker({ listing, selectedKey, onSelect }: {
   );
 }
 
-function ActivityView({ events }: { events: ActivityEvent[] }) {
+function ActivityView({ events, tasks, onOpen }: { events: ActivityEvent[]; tasks: RestockTask[]; onOpen: (taskId: string) => void }) {
+  const [filter, setFilter] = useState("all");
+  const visible = events.filter((event) => filter === "all" || (filter === "attention" ? ["error", "warning"].includes(event.level) : event.level === "success"));
   return (
     <>
       <div className="tool-page-heading">
-        <div><span>Audit trail</span><h1>Activity</h1><p>Real task changes, worker checks, and eBay handoffs.</p></div>
+        <div><h1>Activity</h1><p>The latest {events.length ? `${events.length} ` : ""}task changes, checks, and eBay handoffs.</p></div>
+      </div>
+      <div className="activity-filters" role="group" aria-label="Filter activity">
+        {[{ value: "all", label: "All activity" }, { value: "attention", label: "Needs attention" }, { value: "success", label: "Successful" }].map((option) => <button type="button" key={option.value} aria-pressed={filter === option.value} onClick={() => setFilter(option.value)}>{option.label}</button>)}
       </div>
       <div className="activity-card">
-        {events.length === 0 ? (
-          <div className="tool-empty-state"><Clock3 size={24} /><strong>No activity yet</strong><span>The first task activation will appear here.</span></div>
-        ) : events.map((event) => (
+        {visible.length === 0 ? (
+          <div className="tool-empty-state"><Clock3 size={24} aria-hidden="true" /><strong>{events.length ? "Nothing in this view" : "No activity yet"}</strong><span>{events.length ? "Choose All activity to see your other updates." : "Listing setup, checks and handoffs will appear here."}</span></div>
+        ) : visible.map((event) => (
           <article key={event.id}>
-            <span className={`activity-icon level-${event.level}`}>{event.level === "error" ? <AlertTriangle size={16} /> : <Clock3 size={16} />}</span>
-            <div><strong>{event.message}</strong><p>{event.type.replaceAll("_", " ")}</p></div>
-            <time>{timeLabel(event.createdAt)}</time>
+            <span className={`activity-icon level-${event.level}`} aria-label={event.level}>{event.level === "error" || event.level === "warning" ? <AlertTriangle size={17} /> : event.level === "success" ? <Check size={17} /> : <Clock3 size={17} />}</span>
+            <div><strong>{event.message}</strong><p>{tasks.some((task) => task.id === event.taskId) ? <button type="button" className="activity-task" onClick={() => onOpen(event.taskId!)}>{tasks.find((task) => task.id === event.taskId)!.listing.title} <ArrowRight size={12} aria-hidden="true" /></button> : event.type.replaceAll("_", " ")}</p><time dateTime={event.createdAt} title={new Date(event.createdAt).toLocaleString()}>{timeLabel(event.createdAt)}</time></div>
           </article>
         ))}
       </div>
@@ -775,18 +854,25 @@ const ALERT_OPTIONS: Array<{ key: keyof DiscordAlerts; label: string; detail: st
   { key: "needsYou", label: "Needs you", detail: "Waiting for your OK, out of copies, or something failed." },
 ];
 
-function SettingsView({ status, onSaved }: { status: SystemStatus | null; onSaved: () => Promise<void> }) {
+function SettingsView({ status, profile, profileError, profileLoading, onSaved }: { status: SystemStatus | null; profile: EbayProfile | null; profileError: string; profileLoading: boolean; onSaved: () => Promise<void> }) {
   const [webhookUrl, setWebhookUrl] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
+  const [noticeFailed, setNoticeFailed] = useState(false);
+  const watcher = status?.worker;
+  const lastWorker = watcher?.instances.filter((worker) => worker.mode === "continuous").sort((a, b) => b.heartbeatAt.localeCompare(a.heartbeatAt))[0];
 
   async function saveAlerts(alerts: Partial<DiscordAlerts>) {
     setBusy(true);
+    setNotice("");
+    setNoticeFailed(false);
     try {
       const response = await fetch("/api/integrations/discord", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "alerts", alerts }) });
       if (!response.ok) throw new Error("Could not save alert settings.");
       await onSaved();
+      setNotice("Alert preferences saved.");
     } catch (error) {
+      setNoticeFailed(true);
       setNotice(error instanceof Error ? error.message : "Could not save alert settings.");
     } finally {
       setBusy(false);
@@ -796,6 +882,7 @@ function SettingsView({ status, onSaved }: { status: SystemStatus | null; onSave
   async function discordAction(action: "connect" | "disconnect" | "test" | "preview") {
     setBusy(true);
     setNotice("");
+    setNoticeFailed(false);
     try {
       const response = await fetch("/api/integrations/discord", {
         method: "POST",
@@ -808,6 +895,7 @@ function SettingsView({ status, onSaved }: { status: SystemStatus | null; onSave
       setNotice(payload.warning ?? { connect: "Webhook and avatar saved.", disconnect: "Discord alerts disconnected.", test: "Connection test sent to Discord.", preview: "Every alert type sent as a preview, using one of your listings." }[action]);
       if (action === "connect" || action === "disconnect") await onSaved();
     } catch (error) {
+      setNoticeFailed(true);
       setNotice(error instanceof Error ? error.message : "Discord setup failed.");
     } finally {
       setBusy(false);
@@ -822,34 +910,38 @@ function SettingsView({ status, onSaved }: { status: SystemStatus | null; onSave
         <div>
           <EbayBadge />
           <span>
-            <strong>{status?.ebayConfigured ? "eBay connected" : "eBay not connected"}</strong>
-            <small>{status?.ebayConfigured ? (status.liveWritesAuthorized || status.writeMode === "dry-run" ? "Next can read your listings." : "Next can read your listings but isn't allowed to update them yet.") : "Add your eBay developer keys to .env.local, then restart Next."}</small>
+            <strong>{profile ? `Connected as ${profile.userId}` : profileLoading ? "Checking your eBay account…" : profileError ? "Connection needs attention" : "Connect your eBay account"}</strong>
+            <small>{profile ? "Seller account verified. Listing update permissions are shown below." : profileError || "Connect your seller account so Next can look up your listings."}</small>
           </span>
-          <a className="settings-action" href="/api/ebay/auth/start">{status?.ebayConfigured ? "Allow listing updates" : "Connect eBay"} <ExternalLink size={13} /></a>
+          {status?.ebayOAuthConfigured ? <a className="settings-action" href="/api/ebay/auth/start">{profile ? "Review permissions" : "Connect eBay"} <ExternalLink size={13} /></a> : <a className="settings-action" href="/docs#ebay">Setup guide <ExternalLink size={13} /></a>}
         </div>
         <div>
           <ShieldCheck size={21} />
           <span>
-            <strong>{status?.liveWritesAuthorized ? "Live mode" : "Test mode"}</strong>
+            <strong>{status?.liveWritesAuthorized ? "Live restocks enabled" : status?.writeMode === "live" ? "Live restocks blocked" : "Test mode"}</strong>
             <small>{status?.liveWritesAuthorized
               ? "Restocks change your listings on eBay."
               : status?.writeMode === "live"
                 ? status.liveWritesBlocker ?? "Live mode is on but not ready yet."
-                : "Next shows what it would change, without touching eBay. To go live, set NEXTINSTOCK_EBAY_WRITE_MODE=live in .env.local and restart."}</small>
+                : "Checks prepare a restock plan. Your eBay listings stay unchanged."}</small>
           </span>
-          <span className={`settings-on ${status?.liveWritesAuthorized ? "" : "is-warning"}`}>{status?.liveWritesAuthorized ? "Live" : "Test"}</span>
+          <span className={`settings-on ${status?.liveWritesAuthorized ? "" : "is-warning"}`}>{status?.liveWritesAuthorized ? "Live" : status?.writeMode === "live" ? "Blocked" : "Test"}</span>
         </div>
         <div>
           <Clock3 size={21} />
-          <span><strong>Checking eBay</strong><small>Every {status?.pollSeconds ?? 30} seconds. Default wait before a restock: {Math.round((status?.restockDelaySeconds ?? 60) / 60) >= 1 ? `${Math.round((status?.restockDelaySeconds ?? 60) / 60)} min` : `${status?.restockDelaySeconds}s`}. Each listing can override it.</small></span>
-          <span className="settings-on">On</span>
+          <span><strong>{watcher?.running ? watcher.healthy ? "Watcher running" : "Watcher needs attention" : "Watcher offline"}</strong><small>{watcher?.running ? `Checks every ${durationLabel(status?.pollSeconds ?? 30)}. Default restock hold: ${durationLabel(status?.restockDelaySeconds ?? 60)}.` : "Your queues are saved. Start the local app and watcher to check for sales automatically."}</small>{lastWorker?.lastError && <small className="settings-worker-error">{lastWorker.lastError}</small>}</span>
+          <span className={`settings-on ${watcher?.healthy ? "" : "is-off"}`}>{watcher?.healthy ? "Running" : watcher?.running ? "Check" : "Offline"}</span>
         </div>
         <div>
           <HardDrive size={21} />
-          <span><strong>Photos and history</strong><small className="settings-path">Saved on this computer{status?.storagePath ? ` · ${status.storagePath}` : ""}</small></span>
+          <span><strong>Local storage</strong><small>Queues, photos and activity are saved on this computer. Back up the data folder before moving or updating the app.</small></span>
           <span className="settings-on">{status?.persistentStorage ? "Saved" : "Temporary"}</span>
         </div>
       </div>
+      <details className="settings-runtime">
+        <summary>Local setup &amp; storage details</summary>
+        <div><p>Run the app and continuous watcher together from the project folder:</p><code>npm run start:local</code><p>Checks run every {durationLabel(status?.pollSeconds ?? 30)} while the watcher is open. Default restock hold: {durationLabel(status?.restockDelaySeconds ?? 60)}. Each copy can override it.</p><p>To enable live restocks, grant Nextinstock listing update permissions, set <code>NEXTINSTOCK_EBAY_WRITE_MODE=live</code> in <code>.env.local</code>, and restart. Review your queue before doing this.</p><p>Back up the whole data folder, including the ledger and photos: <code>{status?.dataPath ?? status?.storagePath ?? "Loading…"}</code></p><a href="/docs">Open the setup guide <ExternalLink size={13} /></a></div>
+      </details>
       <section className="settings-discord" aria-labelledby="discord-heading">
         <header>
           <span><strong id="discord-heading">Discord</strong><small>Get a message when something sells, restocks, or needs your OK.</small></span>
@@ -880,7 +972,7 @@ function SettingsView({ status, onSaved }: { status: SystemStatus | null; onSave
           <button type="button" disabled={busy} onClick={() => void discordAction("preview")}>Preview every alert</button>
           <button type="button" className="is-quiet" disabled={busy} onClick={() => void discordAction("disconnect")}>Disconnect</button>
         </div>}
-        {notice && <p className="settings-discord-notice" role="status">{notice}</p>}
+        {notice && <p className={`settings-discord-notice ${noticeFailed ? "is-error" : ""}`} role={noticeFailed ? "alert" : "status"}>{notice}</p>}
       </section>
     </>
   );
