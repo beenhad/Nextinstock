@@ -10,7 +10,6 @@ import { processTask, resolveHandoff } from "./restock-worker";
 
 const directory = mkdtempSync(path.join(os.tmpdir(), "nextinstock-recovery-"));
 process.env.NEXTINSTOCK_DATA_DIR = directory;
-process.env.SELLERMAID_ENV_FILE = "";
 after(() => rmSync(directory, { recursive: true, force: true }));
 let nextId = 123456789;
 

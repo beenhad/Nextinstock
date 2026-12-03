@@ -10,3 +10,10 @@ out
 !.env.example
 .nextinstock
 dist
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.dump
+*.sql.gz
