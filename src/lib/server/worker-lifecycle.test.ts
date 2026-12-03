@@ -11,7 +11,7 @@ test("idle worker publishes a heartbeat and exits promptly during its polling sl
   const directory = mkdtempSync(path.join(os.tmpdir(), "nextinstock-worker-"));
   const child = spawn(process.execPath, ["--import", "tsx", "scripts/restock-worker.ts"], {
     cwd: process.cwd(), stdio: "ignore",
-    env: { ...process.env, NEXTINSTOCK_DATA_DIR: directory, NEXTINSTOCK_EBAY_WRITE_MODE: "dry-run", EBAY_APP_ID: "", EBAY_CERT_ID: "", EBAY_REFRESH_TOKEN: "", SELLERMAID_ENV_FILE: "", NEXTINSTOCK_POLL_SECONDS: "30" },
+    env: { ...process.env, NEXTINSTOCK_DATA_DIR: directory, NEXTINSTOCK_EBAY_WRITE_MODE: "dry-run", EBAY_APP_ID: "", EBAY_CERT_ID: "", EBAY_REFRESH_TOKEN: "", NEXTINSTOCK_POLL_SECONDS: "30" },
   });
   const exit = new Promise<number | null>((resolve, reject) => { child.on("error", reject); child.on("exit", resolve); });
   const state = () => {

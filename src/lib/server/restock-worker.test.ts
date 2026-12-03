@@ -8,7 +8,6 @@ import { appliedCopyMatches, buildRestockPlan, effectiveCopyContent, restockWind
 
 const directory = mkdtempSync(path.join(os.tmpdir(), "nextinstock-plan-"));
 process.env.NEXTINSTOCK_DATA_DIR = directory;
-process.env.SELLERMAID_ENV_FILE = "";
 after(() => rmSync(directory, { recursive: true, force: true }));
 
 const listing = {

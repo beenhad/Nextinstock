@@ -11,7 +11,6 @@ import { GET as finishConsent } from "../../app/api/ebay/auth/callback/route";
 
 const directory = mkdtempSync(path.join(os.tmpdir(), "nextinstock-accounts-"));
 process.env.NEXTINSTOCK_DATA_DIR = directory;
-process.env.SELLERMAID_ENV_FILE = "";
 process.env.EBAY_APP_ID = "fixture-app";
 process.env.EBAY_CERT_ID = "fixture-cert";
 const originalFetch = globalThis.fetch;

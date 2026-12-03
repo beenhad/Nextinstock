@@ -15,7 +15,6 @@ process.env.NEXTINSTOCK_DATA_DIR = directory;
 process.env.EBAY_APP_ID = "fixture";
 process.env.EBAY_CERT_ID = "fixture";
 process.env.EBAY_REFRESH_TOKEN = "fixture-intake";
-process.env.SELLERMAID_ENV_FILE = "";
 const savedFetch = globalThis.fetch;
 after(() => { globalThis.fetch = savedFetch; rmSync(directory, { recursive: true, force: true }); });
 let providerReads = 0;
